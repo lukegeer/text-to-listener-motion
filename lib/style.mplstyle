@@ -1,0 +1,23 @@
+# figure style (matplotlib). Sizes: single column 3.5in, double 7.0in, slide 10x5.6in.
+figure.figsize: 3.5, 2.6
+figure.dpi: 150
+savefig.dpi: 300
+savefig.bbox: tight
+font.family: sans-serif
+font.sans-serif: Helvetica, Arial, DejaVu Sans
+font.size: 8
+axes.titlesize: 9
+axes.labelsize: 8
+xtick.labelsize: 7
+ytick.labelsize: 7
+legend.fontsize: 7
+legend.frameon: False
+axes.spines.top: False
+axes.spines.right: False
+axes.grid: False
+lines.linewidth: 1.2
+lines.markersize: 4
+# Okabe-Ito colour-blind-safe palette
+axes.prop_cycle: cycler('color', ['0072B2', 'D55E00', '009E73', 'CC79A7', 'E69F00', '56B4E9', 'F0E442', '000000'])
+pdf.fonttype: 42
+ps.fonttype: 42
