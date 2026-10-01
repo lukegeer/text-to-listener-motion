@@ -5,3 +5,4 @@ This folder is a uv project (`uv init --app` once; `uv add <dep>`; run with `uv 
 | Script | Purpose | Run |
 |---|---|---|
 | `lib/` | shared loaders, metrics, plotting style (`style.mplstyle`) | imported |
+| `analyses/behavior_vocab.py` | rank and group the body behaviors in Seamless's 3P-V annotations into family / group / subgroup | `uv run analyses/behavior_vocab.py --extracted ~/Documents/research/backbone_data/seamless_3pv_extracted --out ../docs/reports/<date>-behavior-vocabulary/` |
