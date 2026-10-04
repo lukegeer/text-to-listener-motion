@@ -142,6 +142,13 @@ def main():
     res["onset_hits_under_15cm"] = {"n": len(hit), "median_s": round(float(np.median(on)), 2),
                                     "iqr_s": [round(float(q), 2) for q in np.percentile(on, [25, 75])],
                                     "before_start": round(float((on < 0).mean()), 3)}
+    res["onset_hits_under_15cm"]["already_near_at_search_start"] = int((on <= -PAD + 0.01).sum())
+    late = on[on > -PAD + 0.01]
+    res["onset_hits_under_15cm"]["median_s_excluding_those"] = round(float(np.median(late)), 2)
+    res["onset_hits_under_15cm"]["within_2s_excluding_those"] = round(float((np.abs(late) <= 2).mean()), 3)
+    res["touch_min_window_cm_under_15_by_side"] = {
+        sd: {"n": len(R), "rate": round(sum(r["min_window_cm"] < 15 for r in R) / len(R), 3)}
+        for sd in ("right", "left", "both") for R in [[r for r in T if r["side"] == sd]] if R}
     res["median_min_window_cm"] = {"touch": float(np.median([r["min_window_cm"] for r in T])),
                                    "control": float(np.median([r["min_window_cm"] for r in C]))}
     (a.out / "results.json").write_text(json.dumps(res, indent=1))
