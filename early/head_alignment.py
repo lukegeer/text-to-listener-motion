@@ -8,7 +8,9 @@ Head rotation relative to the torso = neck joint rotation composed with head joi
 (SMPL joints 12 and 15, body_pose rows 11 and 14), as Euler angles: pitch (about x, nodding),
 yaw (about y, turning). Per NOD / HEAD_TURN moment: the range (max - min, degrees) of pitch and
 yaw inside the annotated window [start, end + 1) s, the same within 5 s either side, and the
-time of peak angular speed of the behavior's own angle relative to the window. Control: one
+time of peak angular speed of the behavior's own angle relative to the window (chance level: window
+length over the searched span, which is +-5 s clipped at the recording ends). Also whether the
+behavior's own angle moved more than the other angle inside the window. Control: one
 random same-length window per moment from the same recording, at least 5 s from any moment of
 that category (lib/seamless.py). Outputs: tables/moments.csv,
 figures/range.png/pdf, figures/peak.png/pdf, results.json, run.json.
@@ -91,6 +93,7 @@ def main():
                              "pitch_range_window": round(rng_(pitch[w]), 1), "yaw_range_window": round(rng_(yaw[w]), 1),
                              "pitch_range_near": round(rng_(pitch[near]), 1), "yaw_range_near": round(rng_(yaw[near]), 1),
                              "peak_speed_deg_s": round(float(speed[k]), 1), "t_peak": round(float(tk), 2),
+                             "span_s": round((near.stop - near.start) / FPS, 2),
                              "peak_offset_s": round(float(off), 2)})
         print(f"{len(rows)} rows, {f}", flush=True)
 
@@ -117,7 +120,8 @@ def main():
             for nm, S in (("annotated", A_), ("control", C))}
         offs = np.array([r["peak_offset_s"] for r in A_])
         L = np.array([r["end"] - r["start"] for r in A_])
-        chance = float(np.mean(L / (L + 2 * PAD)))  # if the peak fell uniformly in the +-PAD span
+        span = np.array([r["span_s"] for r in A_])  # +-PAD, clipped at the recording ends
+        chance = float(np.mean(L / span))  # if the peak fell uniformly in the searched span
         d["peak_speed_offset"] = {"inside_window": round(float((offs == 0).mean()), 3),
                                   "chance_inside": round(chance, 3),
                                   "ratio_to_chance": round(float((offs == 0).mean()) / chance, 2),
