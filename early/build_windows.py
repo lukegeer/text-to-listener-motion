@@ -9,7 +9,8 @@ Per recording: SMPL-H angles are posed through SMPL-X neutral (skeleton_check.jo
 Windows:
   annotated  every 3P-V moment with behavior labels: [start - 1, end + 2) s; multi-label over
              the 39 categories; side from the variant text, else geometric for contact
-             categories; self-touch target region (face, head, neck, body, lap) geometric.
+             categories; self-touch target region (face, head, neck, body, lap) geometric, set
+             only when a fingertip comes within --contact cm.
   still      annotated STILL / HANDS_AT_REST moments (also labelled as annotated windows).
   masked     3 s windows at least 5 s from any annotated moment that pass the nothing-notable
              mask: mean wrist speed below --speed, every fingertip farther than --contact from
@@ -163,10 +164,11 @@ def main():
             side, target = side_of(variants), ""
             if set(cats) & CONTACT_CATS:
                 best = min(ft["dist"].items(), key=lambda kv: kv[1])
-                target = best[0][1]
-                if not side:
-                    near = {h for (h, r), d in ft["dist"].items() if d <= best[1] + 3}
-                    side = "both" if len(near) == 2 else next(iter(near))
+                if best[1] < a.contact:  # a fingertip really got close; else leave the target blank
+                    target = best[0][1]
+                    if not side:
+                        near = {h for (h, r), d in ft["dist"].items() if d <= best[1] + 3}
+                        side = "both" if len(near) == 2 else next(iter(near))
             rec = np.concatenate([A[sl], J[sl].reshape(sl.stop - sl.start, -1)], axis=1).astype(np.float16)
             frames.append(rec)
             rows.append({"window_id": f"{f}@{s}:{kind}", "file_id": f, "participant": participant(f), "split": split,
