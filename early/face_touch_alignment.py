@@ -9,7 +9,7 @@ skeleton_check.joints, SMPL-X neutral) and take the closest any fingertip of the
 (both hands if no side) gets to any face point (nose, eyes, ears, 51 face landmarks), inside
 the annotated window [start_ts, end_ts + 1) s and within 5 s either side. Control: one random
 window of the same length per moment, same recording, at least 5 s from any face-touch moment.
-Outputs: moments.csv, distance.png/pdf, onset.png/pdf, results.json, run.json.
+Outputs: tables/moments.csv, figures/distance.png/pdf, figures/onset.png/pdf, results.json, run.json.
 
     uv run analyses/face_touch_alignment.py --out ../docs/reports/<date>-skeleton-alignment/
 """
@@ -60,7 +60,8 @@ def main():
     ap.add_argument("--smoke", action="store_true", help="first 10 face-touch moments only")
     a = ap.parse_args()
     t0 = time.time()
-    a.out.mkdir(parents=True, exist_ok=True)
+    for sub in ("figures", "tables"):
+        (a.out / sub).mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(a.seed)
 
     by_rec = collections.defaultdict(list)
@@ -118,7 +119,7 @@ def main():
                          "offset_s": round(float(off), 2), "onset_s": round(onset, 2)})
         print(f"{len(rows)} rows, {f}", flush=True)
 
-    with open(a.out / "moments.csv", "w", newline="") as fh:
+    with open(a.out / "tables" / "moments.csv", "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=list(rows[0]))
         w.writeheader(); w.writerows(rows)
 
@@ -153,7 +154,7 @@ def main():
     ax.set_xlabel("closest fingertip-to-face distance in the window (cm)"); ax.set_ylabel("moments"); ax.legend()
     fig.tight_layout()
     for ext in ("png", "pdf"):
-        fig.savefig(a.out / f"distance.{ext}", dpi=200)
+        fig.savefig(a.out / "figures" / f"distance.{ext}", dpi=200)
     fig, ax = plt.subplots(figsize=(6, 3.5))
     ax.hist(on, np.arange(-PAD, PAD + 3.25, 0.25))
     ax.axvline(0, color="k", lw=0.8)
@@ -161,7 +162,7 @@ def main():
     ax.set_ylabel(f"face touches within 15 cm (n={len(hit)})")
     fig.tight_layout()
     for ext in ("png", "pdf"):
-        fig.savefig(a.out / f"onset.{ext}", dpi=200)
+        fig.savefig(a.out / "figures" / f"onset.{ext}", dpi=200)
 
     git = lambda *x: subprocess.run(["git", *x], capture_output=True, text=True).stdout.strip()
     (a.out / "run.json").write_text(json.dumps({
