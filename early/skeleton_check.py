@@ -27,9 +27,11 @@ FPS = 30
 NOSE, LIP, R_INDEX, L_INDEX = 55, 116, 72, 67  # smplx joint order: 55 body/hand, 21 extra, 51 face landmarks
 
 
-def joints(pose_dir, model_path, chunk=2000):
+def joints(pose_dir, model_path, chunk=2000, frames=None):
     p = {n: np.load(pose_dir / f"{n}.npy") for n in
          ["body_pose", "global_orient", "left_hand_pose", "right_hand_pose", "is_valid"]}
+    if frames is not None:
+        p = {n: v[frames] for n, v in p.items()}
     # flat_hand_mean: Seamless hand angles look absolute (mean pose is already curled)
     model = smplx.SMPLX(model_path=str(model_path), use_pca=False, flat_hand_mean=True)
     out = []
