@@ -1,1 +1,1 @@
-Shared helpers for this project's analyses. `style.mplstyle` is the figure style; use it with `plt.style.use("scripts/lib/style.mplstyle")`.
+Shared helpers for this project's analyses. `style.mplstyle` is the figure style; use it with `plt.style.use("scripts/lib/style.mplstyle")`. `seamless.py` holds the Seamless alignment helpers (data root, frame rate, annotated-plus-control window sampling, Wilson interval); analyses add `scripts/` to `sys.path` and import `lib.seamless`.

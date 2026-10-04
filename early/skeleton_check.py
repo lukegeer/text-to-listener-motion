@@ -15,7 +15,7 @@ the nose and lower lip over the whole recording, with every 3P-V moment shaded.
         --model ~/smplx/SMPLX_NEUTRAL.npz \
         --moment 40 --out <dir>
 """
-import argparse, json
+import argparse, json, sys
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -23,7 +23,9 @@ import numpy as np
 import smplx
 import torch
 
-FPS = 30
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from lib.seamless import FPS  # noqa: E402
+
 NOSE, LIP, R_INDEX, L_INDEX = 55, 116, 72, 67  # smplx joint order: 55 body/hand, 21 extra, 51 face landmarks
 
 
