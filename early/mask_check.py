@@ -36,7 +36,7 @@ Second box: the person <i>holds</i> a notable posture (arms crossed, hands clasp
 <button onclick="exportCsv()">Export marks.csv</button></div><div class="g">%s</div>
 <script>
 const key='maskcheck';let m=JSON.parse(localStorage.getItem(key)||'{}');
-for(const k of Object.keys(m)){if(/^c\d+$/.test(k)){m[k+'_e']=m[k];delete m[k];}}localStorage.setItem(key,JSON.stringify(m));
+for(const k of Object.keys(m)){if(/^c\\d+$/.test(k)){m[k+'_e']=m[k];delete m[k];}}localStorage.setItem(key,JSON.stringify(m));
 document.querySelectorAll('input').forEach(i=>{i.checked=!!m[i.name];i.onchange=()=>{m[i.name]=i.checked;localStorage.setItem(key,JSON.stringify(m));count()}});
 function count(){const t=Object.entries(m).filter(([k,v])=>v);document.getElementById('n').textContent=t.filter(([k])=>!k.endsWith('_s')).length+' does / '+t.filter(([k])=>k.endsWith('_s')).length+' holds, of %d clips';}
 function exportCsv(){let s='name,has_behavior,has_posture\\n';document.querySelectorAll('input[name$="_e"]').forEach(i=>{const n=i.name.slice(0,-2);s+=n+','+(i.checked?1:0)+','+(m[n+'_s']?1:0)+'\\n'});
