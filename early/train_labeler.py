@@ -1,0 +1,229 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["numpy", "scikit-learn", "matplotlib"]
+# ///
+"""Small motion labeler on the pose-window dataset (plan 2026-10-04, step 3).
+
+Features per window, all length-invariant (mean / max / min over frames, never the frame
+count): wrist speed and displacement per hand, hand height relative to the shoulders, hand
+separation, fingertip distance to face / head / neck / body / lap per hand, finger motion
+relative to the wrist, torso lean and its change, head pitch/yaw range (from joint positions).
+One gradient-boosted classifier per category (one-vs-rest). Event categories train against all
+other windows including masked and still negatives; state categories (held postures) train only
+on annotated and still windows, since a masked window's posture is unknown.
+Evaluation: 5-fold cross-validation grouped by participant on the train split, then the fixed
+test split; per category precision, recall, average precision, with the masked-vs-still
+distinction for events. Also a clip-level split of the training people, to show how much the
+labeler gains from having seen the person.
+Outputs under --out: tables/per_category.csv, figures/pr.png/pdf, results.json, run.json, and
+the fitted models under --models (joblib).
+
+    uv run analyses/train_labeler.py --out ../docs/reports/<date>-labeler/
+"""
+import argparse, csv, json, subprocess, sys, time
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from lib.seamless import D, FPS  # noqa: E402
+
+TIPS = {"left": [60, 61, 62, 63, 64], "right": [65, 66, 67, 68, 69]}
+WRIST = {"left": 20, "right": 21}
+SHOULDER = {"left": 16, "right": 17}
+REGION = {"face": [55, 56, 57], "head": [15, 58, 59], "neck": [12], "body": [3, 6, 9, 13, 14, 16, 17], "lap": [1, 2, 4, 5]}
+STATE = {"ARMS_CROSSED", "HANDS_CLASPED", "HANDS_ON_HIPS", "HANDS_AT_REST", "LEAN_FORWARD", "LEAN_BACK", "LEAN_SIDE",
+         "SLUMP_HUNCH", "STRAIGHTEN", "STILL", "LEGS_CROSSED", "FACE_PARTNER"}
+FAMILY = {"illustrator": ["GESTURE_UNSPECIFIED", "OPEN_PALMS", "HANDS_RAISE", "POINT_OUTWARD", "POINT_SELF", "DEPICT", "BEAT"],
+          "self_contact": ["FACE_TOUCH", "HEAD_HAIR_TOUCH", "NECK_TOUCH", "BODY_TOUCH"],
+          "hands_together": ["HANDS_CLASPED", "HANDS_RUB_TAP"],
+          "posture": ["ARMS_CROSSED", "HANDS_ON_HIPS", "HANDS_AT_REST", "LEAN_FORWARD", "LEAN_BACK", "LEAN_SIDE", "SLUMP_HUNCH", "STRAIGHTEN"]}
+MIN_POS = 30  # categories with fewer positives in the train split are skipped
+
+
+def stats(x):
+    return [float(np.nanmean(x)), float(np.nanmax(x)), float(np.nanmin(x))]
+
+
+def features(J):
+    """J: (n, 70, 3) float32 joint positions. Returns a flat feature list and its names."""
+    f, names = [], []
+    def add(name, vals):
+        f.extend(vals); names.extend([f"{name}_{s}" for s in ("mean", "max", "min")][:len(vals)])
+    up = -J[:, :, 1]  # y points down in this frame
+    shoulder_mid = (J[:, 16] + J[:, 17]) / 2
+    for h in ("left", "right"):
+        w = J[:, WRIST[h]]
+        v = np.linalg.norm(np.diff(w, axis=0), axis=1) * FPS
+        add(f"{h}_wrist_speed", stats(v))
+        add(f"{h}_wrist_disp", [float(np.linalg.norm(w.max(0) - w.min(0)))])
+        add(f"{h}_hand_height", stats(up[:, WRIST[h]] - (-shoulder_mid[:, 1])))
+        add(f"{h}_hand_forward", stats(J[:, WRIST[h], 2] - shoulder_mid[:, 2]))
+        add(f"{h}_hand_lateral", stats((J[:, WRIST[h], 0] - shoulder_mid[:, 0]) * (1 if h == "right" else -1)))
+        rel = J[:, TIPS[h]] - J[:, [WRIST[h]]]
+        add(f"{h}_finger_speed", stats(np.linalg.norm(np.diff(rel, axis=0), axis=-1).mean(1) * FPS))
+        add(f"{h}_finger_spread", stats(np.linalg.norm(rel, axis=-1).mean(1)))
+        for r, idx in REGION.items():
+            d = np.linalg.norm(J[:, TIPS[h], None] - J[:, None, idx], axis=-1).min(axis=(1, 2))
+            add(f"{h}_tip_to_{r}", stats(d))
+    sep = np.linalg.norm(J[:, WRIST["left"]] - J[:, WRIST["right"]], axis=1)
+    add("hand_sep", stats(sep))
+    tipsep = np.linalg.norm(J[:, TIPS["left"], None] - J[:, None, TIPS["right"]], axis=-1).min(axis=(1, 2))
+    add("tip_sep", stats(tipsep))
+    cross = (J[:, WRIST["left"], 0] - J[:, WRIST["right"], 0])  # left wrist right of right wrist = crossed (camera x)
+    add("wrist_cross", stats(cross))
+    lean = J[:, 9] - J[:, 0]
+    lean = lean / np.linalg.norm(lean, axis=1, keepdims=True)
+    add("lean_forward", stats(lean[:, 2]))
+    add("lean_side", stats(lean[:, 0]))
+    ang = np.degrees(np.arccos(np.clip((lean * lean[0]).sum(1), -1, 1)))
+    add("lean_change", [float(ang.max())])
+    head = J[:, 55] - J[:, 12]  # nose minus neck: head direction
+    head = head / np.linalg.norm(head, axis=1, keepdims=True)
+    add("head_pitch_range", [float(np.ptp(np.degrees(np.arcsin(np.clip(-head[:, 1], -1, 1)))))])
+    add("head_yaw_range", [float(np.ptp(np.degrees(np.arctan2(head[:, 0], head[:, 2]))))])
+    return f, names
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--windows", type=Path, default=D / "seamless_windows")
+    ap.add_argument("--models", type=Path, default=D / "labeler")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--smoke", action="store_true", help="500 windows, 3 categories")
+    a = ap.parse_args()
+    t0 = time.time()
+    for sub in ("figures", "tables"):
+        (a.out / sub).mkdir(parents=True, exist_ok=True)
+    from sklearn.ensemble import HistGradientBoostingClassifier
+    from sklearn.metrics import average_precision_score, precision_recall_curve
+    from sklearn.model_selection import GroupKFold
+    import joblib
+
+    rows = list(csv.DictReader(open(a.windows / "windows.csv")))
+    if a.smoke:
+        rows = rows[:500]
+    F = np.load(a.windows / "frames.npy", mmap_mode="r")
+    X, names = [], None
+    for r in rows:
+        o, n = int(r["frame_offset"]), int(r["n_frames"])
+        J = np.asarray(F[o:o + n, 156:]).astype(np.float32).reshape(n, 70, 3)
+        f, names = features(J)
+        X.append(f)
+    X = np.array(X, dtype=np.float32)
+    cats = sorted({c for r in rows for c in r["categories"].split("|") if c})
+    min_pos = 5 if a.smoke else MIN_POS
+    if a.smoke:
+        cats = ["FACE_TOUCH", "HANDS_CLASPED", "OPEN_PALMS"]
+    Y = {c: np.array([c in r["categories"].split("|") for r in rows]) for c in cats}
+    kind = np.array([r["kind"] for r in rows])
+    split = np.array([r["split"] for r in rows])
+    groups = np.array([r["participant"] for r in rows])
+    valid_frac = np.array([float(r["valid_frac"]) for r in rows])
+    usable = valid_frac >= 0.5
+
+    def fit(Xtr, ytr):
+        return HistGradientBoostingClassifier(max_iter=300, learning_rate=0.06, max_leaf_nodes=15,
+                                              class_weight="balanced", random_state=a.seed).fit(Xtr, ytr)
+
+    def evaluate(y, p, mask):
+        y, p = y[mask], p[mask]
+        if y.sum() == 0 or (~y).sum() == 0:
+            return None
+        ap_ = float(average_precision_score(y, p))
+        pr, rc, th = precision_recall_curve(y, p)
+        f1 = 2 * pr * rc / np.maximum(pr + rc, 1e-9)
+        k = int(np.argmax(f1[:-1])) if len(th) else 0
+        return {"ap": round(ap_, 3), "precision": round(float(pr[k]), 3), "recall": round(float(rc[k]), 3),
+                "threshold": round(float(th[k]), 3) if len(th) else None, "n_pos": int(y.sum()), "n_neg": int((~y).sum())}
+
+    per_cat, models = {}, {}
+    tr = (split == "train") & usable
+    te = (split == "test") & usable
+    for c in cats:
+        y = Y[c]
+        rows_ok = usable & ((kind != "masked") if c in STATE else np.ones(len(rows), bool))
+        if (y & tr & rows_ok).sum() < min_pos:
+            per_cat[c] = {"skipped": f"only {int((y & tr & rows_ok).sum())} train positives"}
+            continue
+        # 5-fold by participant on the train split
+        p_cv = np.full(len(rows), np.nan)
+        idx = np.flatnonzero(tr & rows_ok)
+        for fold_tr, fold_te in GroupKFold(5).split(idx, groups=groups[idx]):
+            m = fit(X[idx[fold_tr]], y[idx[fold_tr]])
+            p_cv[idx[fold_te]] = m.predict_proba(X[idx[fold_te]])[:, 1]
+        cv_mask = ~np.isnan(p_cv)
+        # clip-level split of the same training people (5 folds ignoring participant)
+        p_clip = np.full(len(rows), np.nan)
+        rng = np.random.default_rng(a.seed)
+        perm = rng.permutation(idx)
+        for k in range(5):
+            fold_te = perm[k::5]; fold_tr = np.setdiff1d(idx, fold_te)
+            m = fit(X[fold_tr], y[fold_tr])
+            p_clip[fold_te] = m.predict_proba(X[fold_te])[:, 1]
+        # final model on all train people, scored on the held-out test people
+        m = fit(X[idx], y[idx])
+        models[c] = m
+        p_te = np.full(len(rows), np.nan)
+        tidx = np.flatnonzero(te & rows_ok)
+        p_te[tidx] = m.predict_proba(X[tidx])[:, 1]
+        d = {"cv_by_participant": evaluate(y, p_cv, cv_mask),
+             "cv_by_clip_same_people": evaluate(y, p_clip, ~np.isnan(p_clip)),
+             "test_people": evaluate(y, p_te, ~np.isnan(p_te))}
+        if c not in STATE:
+            d["test_people_vs_masked_only"] = evaluate(y, p_te, ~np.isnan(p_te) & (y | (kind == "masked")))
+            d["test_people_vs_annotated_only"] = evaluate(y, p_te, ~np.isnan(p_te) & (kind != "masked"))
+        per_cat[c] = d
+        print(c, d["test_people"], flush=True)
+
+    a.models.mkdir(parents=True, exist_ok=True)
+    joblib.dump({"models": models, "feature_names": names, "state": sorted(STATE)}, a.models / "labeler_v0.joblib")
+
+    with open(a.out / "tables" / "per_category.csv", "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["category", "state", "setting", "ap", "precision", "recall", "threshold", "n_pos", "n_neg"])
+        for c, d in per_cat.items():
+            if "skipped" in d:
+                w.writerow([c, c in STATE, "skipped", d["skipped"], "", "", "", "", ""]); continue
+            for setting, e in d.items():
+                if e:
+                    w.writerow([c, c in STATE, setting, e["ap"], e["precision"], e["recall"], e["threshold"], e["n_pos"], e["n_neg"]])
+    fam = {}
+    for name, members in FAMILY.items():
+        aps = [per_cat[c]["test_people"]["ap"] for c in members if c in per_cat and "test_people" in per_cat[c] and per_cat[c]["test_people"]]
+        fam[name] = {"mean_ap_test_people": round(float(np.mean(aps)), 3) if aps else None, "categories_scored": len(aps)}
+    res = {"windows_used": int(usable.sum()), "train_windows": int(tr.sum()), "test_windows": int(te.sum()),
+           "features": len(names), "categories_scored": sum("skipped" not in d for d in per_cat.values()),
+           "categories_skipped": [c for c, d in per_cat.items() if "skipped" in d],
+           "per_category": per_cat, "families": fam,
+           "mean_ap_test_people": round(float(np.mean([d["test_people"]["ap"] for d in per_cat.values() if "test_people" in d and d["test_people"]])), 3),
+           "mean_ap_cv_participant": round(float(np.mean([d["cv_by_participant"]["ap"] for d in per_cat.values() if "cv_by_participant" in d and d["cv_by_participant"]])), 3),
+           "mean_ap_cv_clip_same_people": round(float(np.mean([d["cv_by_clip_same_people"]["ap"] for d in per_cat.values() if "cv_by_clip_same_people" in d and d["cv_by_clip_same_people"]])), 3)}
+    (a.out / "results.json").write_text(json.dumps(res, indent=1))
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    plt.style.use(Path(__file__).resolve().parents[1] / "lib" / "style.mplstyle")
+    scored = [(c, d["test_people"]["ap"], d["cv_by_clip_same_people"]["ap"]) for c, d in per_cat.items()
+              if "test_people" in d and d["test_people"] and d["cv_by_clip_same_people"]]
+    scored.sort(key=lambda t: -t[1])
+    fig, ax = plt.subplots(figsize=(7, 0.28 * len(scored) + 1.2))
+    yy = np.arange(len(scored))
+    ax.barh(yy + 0.2, [t[2] for t in scored], 0.4, label="same people, held-out clips")
+    ax.barh(yy - 0.2, [t[1] for t in scored], 0.4, label="held-out people")
+    ax.set_yticks(yy); ax.set_yticklabels([t[0] for t in scored], fontsize=7); ax.invert_yaxis()
+    ax.set_xlabel("average precision (1 = perfect ranking; chance = share of positives)"); ax.set_xlim(0, 1); ax.legend(loc="lower right")
+    fig.tight_layout()
+    for ext in ("png", "pdf"):
+        fig.savefig(a.out / "figures" / f"pr.{ext}", dpi=200)
+
+    git = lambda *x: subprocess.run(["git", *x], capture_output=True, text=True).stdout.strip()
+    (a.out / "run.json").write_text(json.dumps({"argv": sys.argv, "commit": git("rev-parse", "HEAD"), "windows": str(a.windows),
+                                                 "models": str(a.models), "seed": a.seed, "seconds": round(time.time() - t0, 1)}, indent=1))
+    print(json.dumps({k: v for k, v in res.items() if k != "per_category"}, indent=1))
+
+
+if __name__ == "__main__":
+    main()
