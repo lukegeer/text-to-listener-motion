@@ -92,6 +92,7 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--smoke", action="store_true", help="500 windows, 3 categories")
+    ap.add_argument("--families", action="store_true", help="label at the family level (illustrator, self_contact, hands_together, posture, head) instead of the 39 categories")
     a = ap.parse_args()
     t0 = time.time()
     for sub in ("figures", "tables"):
@@ -117,6 +118,11 @@ def main():
     if a.smoke:
         cats = ["FACE_TOUCH", "HANDS_CLASPED", "OPEN_PALMS"]
     Y = {c: np.array([c in r["categories"].split("|") for r in rows]) for c in cats}
+    if a.families:
+        fam_all = dict(FAMILY, head=["NOD", "HEAD_SHAKE", "HEAD_TILT", "HEAD_TURN", "HEAD_DOWN", "HEAD_UP", "HEAD_OTHER"])
+        Y = {f: np.array([bool(set(r["categories"].split("|")) & set(m)) for r in rows]) for f, m in fam_all.items()}
+        cats = list(Y)
+        STATE.add("posture")
     kind = np.array([r["kind"] for r in rows])
     split = np.array([r["split"] for r in rows])
     groups = np.array([r["participant"] for r in rows])
@@ -178,7 +184,7 @@ def main():
         print(c, d["test_people"], flush=True)
 
     a.models.mkdir(parents=True, exist_ok=True)
-    joblib.dump({"models": models, "feature_names": names, "state": sorted(STATE)}, a.models / "labeler_v0.joblib")
+    joblib.dump({"models": models, "feature_names": names, "state": sorted(STATE)}, a.models / ("labeler_v0_families.joblib" if a.families else "labeler_v0.joblib"))
 
     with open(a.out / "tables" / "per_category.csv", "w", newline="") as fh:
         w = csv.writer(fh)
@@ -191,6 +197,7 @@ def main():
                     w.writerow([c, c in STATE, setting, e["ap"], e["precision"], e["recall"], e["threshold"], e["n_pos"], e["n_neg"]])
     fam = {}
     for name, members in FAMILY.items():
+        members = [name] if a.families else members
         aps = [per_cat[c]["test_people"]["ap"] for c in members if c in per_cat and "test_people" in per_cat[c] and per_cat[c]["test_people"]]
         fam[name] = {"mean_ap_test_people": round(float(np.mean(aps)), 3) if aps else None, "categories_scored": len(aps)}
     res = {"windows_used": int(usable.sum()), "train_windows": int(tr.sum()), "test_windows": int(te.sum()),
