@@ -1,17 +1,20 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["numpy", "scikit-learn", "matplotlib"]
+# dependencies = ["numpy", "scipy", "scikit-learn", "matplotlib"]
 # ///
 """Label every cached Seamless recording with the family labeler (plan 2026-10-04, step 5).
 
 Per recording: 3 s windows at a 1 s hop over the cached 70-joint positions, features from
-train_labeler.features, one probability per family (illustrator, self_contact, hands_together,
-posture, head) from labeler_v0_families.joblib. Windows with under half their frames tracked
+train_labeler.features plus train_labeler.head_rhythm (the model's feature_names pick which are
+used, so v0 and v1 models both work), one probability per family (illustrator, self_contact,
+hands_together, posture, head) from --model (default labeler_v1_headrhythm_families.joblib, the
+head-rhythm trees of docs/reports/2026-10-13-labeler-v1). Windows with under half their frames tracked
 are skipped. Windows passing the build_windows nothing-notable mask (mean wrist speed under
 --speed, every fingertip farther than --contact cm from face/head/neck/body, lean change under
 --lean degrees) are not scored for the event families; posture is a state and is scored
 everywhere. A family fires when its probability reaches its threshold (best-F1 on the
-held-out people from the labeler report); consecutive firing windows merge into one event.
+held-out people, the test_people rows of --thresholds, the labeler report's family
+per_category.csv); consecutive firing windows merge into one event.
 Per event: side (self_contact: the hand(s) whose fingertip comes within 3 cm of the closest;
 illustrator / hands_together: both if the smaller wrist displacement is at least half the
 larger, else the larger hand), size (mean over frames of the larger wrist's distance from its
@@ -31,11 +34,12 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from lib.seamless import D, FPS  # noqa: E402
-from train_labeler import REGION, TIPS, WRIST, SHOULDER, features  # noqa: E402
+from train_labeler import REGION, TIPS, WRIST, SHOULDER, features, head_rhythm  # noqa: E402
 
 CONTACT_REGIONS = ("face", "head", "neck", "body")
 HAND_FAMILIES = ("illustrator", "self_contact", "hands_together")
-THRESHOLD = {"illustrator": 0.64, "self_contact": 0.622, "hands_together": 0.395, "posture": 0.35, "head": 0.476}
+THRESHOLD = {}  # family -> probability, filled from --thresholds in main
+REPORTS = Path(__file__).resolve().parents[2] / "docs" / "reports"
 WIN, HOP = 3, 1  # s
 
 
@@ -63,10 +67,11 @@ def label_recording(J, valid, models, a):
         if valid[sl].mean() < 0.5:
             continue
         f, names = features(J[sl].astype(np.float32))
-        f = dict(zip(names, f))
+        f2, n2 = head_rhythm(J[sl].astype(np.float32))
+        f = dict(zip(names + n2, f + f2))
         quiet = (max(f["left_wrist_speed_mean"], f["right_wrist_speed_mean"]) < a.speed and f["lean_change_mean"] < a.lean
                  and min(f[f"{h}_tip_to_{r}_min"] for h in TIPS for r in CONTACT_REGIONS) * 100 > a.contact)
-        X.append([f[k] for k in names]); keep.append(st); masked.append(quiet)
+        X.append([f[k] for k in a.feature_names]); keep.append(st); masked.append(quiet)
     stats = {"windows": len(starts), "scored": len(keep), "masked": int(sum(masked))}
     if not keep:
         return [], stats
@@ -115,7 +120,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--joints", type=Path, default=D / "seamless_joints")
     ap.add_argument("--poses", type=Path, default=D / "seamless_pose")
-    ap.add_argument("--model", type=Path, default=D / "labeler" / "labeler_v0_families.joblib")
+    ap.add_argument("--model", type=Path, default=D / "labeler" / "labeler_v1_headrhythm_families.joblib")
+    ap.add_argument("--thresholds", type=Path, default=REPORTS / "2026-10-13-labeler-v1" / "headrhythm_families" / "tables" / "per_category.csv",
+                    help="family per_category.csv of the labeler report; the test_people threshold per family is used")
     ap.add_argument("--events-dir", type=Path, default=D / "seamless_events")
     ap.add_argument("--speed", type=float, default=0.05, help="mask: max mean wrist speed, m/s")
     ap.add_argument("--contact", type=float, default=12, help="mask / target: fingertip-to-body distance, cm")
@@ -128,7 +135,10 @@ def main():
         (a.out / sub).mkdir(parents=True, exist_ok=True)
     a.events_dir.mkdir(parents=True, exist_ok=True)
     import joblib
-    models = joblib.load(a.model)["models"]
+    bundle = joblib.load(a.model)
+    models, a.feature_names = bundle["models"], bundle["feature_names"]
+    THRESHOLD.update({r["category"]: float(r["threshold"]) for r in csv.DictReader(open(a.thresholds)) if r["setting"] == "test_people"})
+    assert set(THRESHOLD) == set(models), (set(THRESHOLD), set(models))
 
     recs = sorted(f.stem for f in a.joints.glob("*.npy"))
     if a.smoke:
@@ -204,7 +214,7 @@ def main():
     git = lambda *x: subprocess.run(["git", *x], capture_output=True, text=True).stdout.strip()
     (a.out / "run.json").write_text(json.dumps({"argv": sys.argv, "commit": git("rev-parse", "HEAD"), "repo_commit": None,
                                                  "joints": str(a.joints), "poses": str(a.poses), "model": str(a.model),
-                                                 "events_dir": str(a.events_dir), "thresholds": THRESHOLD,
+                                                 "events_dir": str(a.events_dir), "thresholds_table": str(a.thresholds), "thresholds": THRESHOLD, "features": len(a.feature_names),
                                                  "seconds": round(time.time() - t0, 1)}, indent=1))
     print(json.dumps(res, indent=1))
 
