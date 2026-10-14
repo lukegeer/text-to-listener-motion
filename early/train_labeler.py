@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["numpy", "scikit-learn", "matplotlib"]
+# dependencies = ["numpy", "scipy", "scikit-learn", "matplotlib"]
 # ///
 """Small motion labeler on the pose-window dataset (plan 2026-10-04, step 3).
 
@@ -16,9 +16,14 @@ test split; per category precision, recall, average precision, with the masked-v
 distinction for events. Also a clip-level split of the training people, to show how much the
 labeler gains from having seen the person.
 Outputs under --out: tables/per_category.csv, figures/pr.png/pdf, results.json, run.json, and
-the fitted models under --models (joblib).
+the fitted models under --models (joblib, named by --name).
+--head-rhythm (labeler v1 candidate 3, 2026-10-13) adds eight head-rhythm features: for head pitch
+and yaw (nose 55 relative to neck 12, degrees, mean removed) the power in the 1 to 4 Hz band, that
+band's share of the total power, the number of peaks plus valleys per second with prominence 2
+degrees, and the dominant frequency above 0.5 Hz.
 
     uv run analyses/train_labeler.py --out ../docs/reports/<date>-labeler/
+    uv run analyses/train_labeler.py --families --head-rhythm --name labeler_v1_headrhythm --out <dir>
 """
 import argparse, csv, json, subprocess, sys, time
 from pathlib import Path
@@ -85,6 +90,28 @@ def features(J):
     return f, names
 
 
+def head_rhythm(J):
+    """Rhythm of head pitch and yaw over the window: 1 to 4 Hz band power (deg^2), its share of the
+    total power, peaks plus valleys per second (prominence 2 deg), dominant frequency (Hz)."""
+    from scipy.signal import find_peaks
+    head = J[:, 55] - J[:, 12]
+    head = head / np.linalg.norm(head, axis=1, keepdims=True)
+    series = {"pitch": np.degrees(np.arcsin(np.clip(-head[:, 1], -1, 1))), "yaw": np.degrees(np.arctan2(head[:, 0], head[:, 2]))}
+    f, names = [], []
+    for k, s in series.items():
+        s = s - s.mean()
+        n = len(s)
+        P = np.abs(np.fft.rfft(s)) ** 2 * 2 / n ** 2  # one-sided power, sums to the variance
+        fr = np.fft.rfftfreq(n, 1 / FPS)
+        band = P[(fr >= 1) & (fr <= 4)].sum()
+        above = fr >= 0.5
+        dom = float(fr[above][np.argmax(P[above])]) if above.any() else 0.0
+        peaks = len(find_peaks(s, prominence=2)[0]) + len(find_peaks(-s, prominence=2)[0])
+        f += [float(band), float(band / max(P.sum(), 1e-9)), peaks * FPS / n, dom]
+        names += [f"head_{k}_band_1_4hz", f"head_{k}_band_frac", f"head_{k}_peaks_per_s", f"head_{k}_dom_hz"]
+    return f, names
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--windows", type=Path, default=D / "seamless_windows")
@@ -93,6 +120,8 @@ def main():
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--smoke", action="store_true", help="500 windows, 3 categories")
     ap.add_argument("--families", action="store_true", help="label at the family level (illustrator, self_contact, hands_together, posture, head) instead of the 39 categories")
+    ap.add_argument("--head-rhythm", action="store_true", help="add the eight head-rhythm features (labeler v1 candidate 3)")
+    ap.add_argument("--name", default="labeler_v0", help="model file stem under --models")
     a = ap.parse_args()
     t0 = time.time()
     for sub in ("figures", "tables"):
@@ -111,6 +140,9 @@ def main():
         o, n = int(r["frame_offset"]), int(r["n_frames"])
         J = np.asarray(F[o:o + n, 156:]).astype(np.float32).reshape(n, 70, 3)
         f, names = features(J)
+        if a.head_rhythm:
+            f2, n2 = head_rhythm(J)
+            f, names = f + f2, names + n2
         X.append(f)
     X = np.array(X, dtype=np.float32)
     cats = sorted({c for r in rows for c in r["categories"].split("|") if c})
@@ -184,7 +216,7 @@ def main():
         print(c, d["test_people"], flush=True)
 
     a.models.mkdir(parents=True, exist_ok=True)
-    joblib.dump({"models": models, "feature_names": names, "state": sorted(STATE)}, a.models / ("labeler_v0_families.joblib" if a.families else "labeler_v0.joblib"))
+    joblib.dump({"models": models, "feature_names": names, "state": sorted(STATE)}, a.models / (f"{a.name}_families.joblib" if a.families else f"{a.name}.joblib"))
 
     with open(a.out / "tables" / "per_category.csv", "w", newline="") as fh:
         w = csv.writer(fh)
