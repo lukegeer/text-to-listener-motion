@@ -1,0 +1,247 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["numpy", "torch>=2.4", "transformers>=5.0", "peft>=0.21"]
+# ///
+"""Generate the held-out test turns under the v0 model and its baselines (docs/plan.md §3 baselines, §5.1, §5.2).
+
+For every test participant (41), --n-per-person turns sampled with seed 0 (turns whose partner turn has
+3+ words first, the rest only to fill), the reply is generated under each --mode:
+  v0          base model + adapter (train.py), the corpus's own system prompt with the person's dials.
+  no-persona  same adapter, the dials sentence removed from the system prompt (what conditioning
+              dropout trained); the floor of persona_match.py.
+  prompted    base model without the adapter, base tokenizer (the 20 tokens are plain text to it):
+              dials sentence + the token list with plain descriptions + an instruction to interleave
+              them + two few-shot examples from the train split.
+  two-stage   the prompted base model writes plain text (same persona prompt, told to use words only),
+              then the adapter model inserts tokens into that fixed text: a constrained second pass
+              whose logits are masked at every step to the next piece of the fixed text or one of the
+              20 tokens (EOS once the text is spent).
+  real        the corpus's own assistant turns for the same sampled ids (no model; the ceiling).
+--dial-sweep <dial> instead generates the same turns under the first --mode with that dial at its
+5th / 25th / 50th / 75th / 95th percentile over participants (dials_per_participant.csv), the other
+dials at their median, system prompt from build_corpus.persona (calibration, plan §5.2).
+Sampling: temperature 0.7, top-p 0.9, max 120 new tokens, batched with left padding. Thinking off.
+Outputs under --out: <mode>.jsonl (participant, example id, mode, dial_setting, text, tokens, n_words),
+<mode>_sweep_<dial>.jsonl, run.json (model, adapter, commit, timings per mode).
+
+    uv run analyses/generate.py --adapter ~/backbone/runs/v0/adapter --out <dir>                  # GPU machine
+    uv run analyses/generate.py --smoke --adapter <scratch>/smoke/adapter --out <scratch>/gen       # this Mac
+"""
+import argparse, collections, csv, json, random, re, subprocess, sys, time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from analyses.build_corpus import PERSONA_HEAD, persona  # noqa: E402
+from lib.seamless import D  # noqa: E402
+
+PERSONA_SPLIT = " This person "
+DIALS = ["gesture_rate", "adaptor_share", "amplitude", "pre_answer_latency_s", "intra_turn_pauses_per_100w"]
+LEVELS = [5, 25, 50, 75, 95]
+MODES = ["v0", "no-persona", "prompted", "two-stage", "real"]
+CHAT_SPECIAL = re.compile(r"<\|[^|]*\|>")
+
+
+def token_re(tokens):
+    return re.compile("|".join(re.escape(t) for t in tokens))
+
+
+def sample_turns(test, n_per_person, rng):
+    by_p = collections.defaultdict(list)
+    for e in test:
+        by_p[e["participant"]].append(e)
+    out = []
+    for p in sorted(by_p):
+        ex = by_p[p]
+        good = [e for e in ex if len(e["messages"][-2]["content"].split()) >= 3]
+        rest = [e for e in ex if e not in good]
+        rng.shuffle(good); rng.shuffle(rest)
+        out += (good + rest)[:n_per_person]
+    return out
+
+
+def prompted_system(dials_sentence, tokens, shots):
+    lines = [dials_sentence, "",
+             "Write the reply as this person would say it, with these markers interleaved with the words, in the"
+             " same style as the examples. The markers:"]
+    lines += [f"  {t}: {name}" for t, name in tokens.items()]
+    lines += ["Put <LAT_SHORT> or <LAT_LONG> first, pause markers between words, a movement marker before the word"
+              " it starts on with its side / size / target markers right after it, and <END_B> after the word it ends"
+              " on. Reply with the marked-up words only, nothing else.", "", "Examples:"]
+    for s in shots:
+        lines += [f"Partner said: {s['messages'][-2]['content']}", f"Reply: {s['messages'][-1]['content']}", ""]
+    return "\n".join(lines)
+
+
+class FixedText:
+    """Logits mask for the two-stage insertion pass: next fixed-text piece or any behavior token; EOS when spent.
+    At most max_run tokens in a row (ponytail: a real turn never has more than a handful between two words)."""
+
+    def __init__(self, texts, token_ids, eos, prompt_len, max_run=8):
+        self.texts, self.token_ids, self.eos, self.prompt_len, self.max_run = texts, torch.tensor(token_ids), eos, prompt_len, max_run
+        self.tok_set = set(token_ids)
+
+    def __call__(self, input_ids, scores):
+        mask = torch.full_like(scores, float("-inf"))
+        for i in range(scores.shape[0]):
+            gen = input_ids[i, self.prompt_len:].tolist()
+            k = sum(g not in self.tok_set for g in gen)
+            run = 0
+            while run < len(gen) and gen[-1 - run] in self.tok_set:
+                run += 1
+            if gen and gen[-1] == self.eos:
+                mask[i, self.eos] = 0
+            elif k < len(self.texts[i]):
+                mask[i, self.texts[i][k]] = 0
+                if run < self.max_run:
+                    mask[i, self.token_ids] = 0
+            else:
+                mask[i, self.eos] = 0
+                if run < self.max_run:
+                    mask[i, self.token_ids] = 0
+        return scores + mask
+
+
+@torch.no_grad()
+def generate(model, tok, msg_lists, a, fixed=None, token_ids=None, suppress=None):
+    """Batched generation; returns one decoded string per message list, in order."""
+    tok.padding_side = "left"
+    prompts = [tok.apply_chat_template(m, tokenize=False, add_generation_prompt=True, enable_thinking=False) for m in msg_lists]
+    order = sorted(range(len(prompts)), key=lambda i: len(prompts[i]))
+    out = [None] * len(prompts)
+    for s in range(0, len(order), a.batch):
+        idx = order[s:s + a.batch]
+        enc = tok([prompts[i] for i in idx], return_tensors="pt", padding=True, add_special_tokens=False).to(model.device)
+        kw = dict(do_sample=True, temperature=0.7, top_p=0.9, max_new_tokens=a.max_new_tokens, pad_token_id=tok.pad_token_id)
+        if fixed is not None:
+            texts = [tok(" " + fixed[i], add_special_tokens=False).input_ids for i in idx]
+            kw["logits_processor"] = [FixedText(texts, token_ids, tok.eos_token_id, enc.input_ids.shape[1])]
+            kw["max_new_tokens"] = max(len(t) for t in texts) + a.max_new_tokens
+        if suppress:
+            kw["suppress_tokens"] = suppress
+        gen = model.generate(**enc, **kw)[:, enc.input_ids.shape[1]:]
+        for i, g in zip(idx, gen):
+            g = g.tolist()
+            if tok.eos_token_id in g:
+                g = g[:g.index(tok.eos_token_id)]
+            out[i] = CHAT_SPECIAL.sub("", tok.decode(g, skip_special_tokens=False)).strip()
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--model", default="Qwen/Qwen3.5-9B")
+    ap.add_argument("--adapter", type=Path, required=True, help="train.py's <out>/adapter")
+    ap.add_argument("--corpus", type=Path, default=D / "corpus_v1")
+    ap.add_argument("--dials", type=Path, default=Path(__file__).resolve().parents[2] / "docs/reports/2026-10-13-dials/tables/dials_per_participant.csv")
+    ap.add_argument("--cuts", type=Path, default=Path(__file__).resolve().parents[2] / "docs/reports/2026-10-15-corpus-v1/results.json",
+                    help="results.json holding dial_tercile_cuts (the persona wording)")
+    ap.add_argument("--mode", nargs="+", default=MODES, choices=MODES)
+    ap.add_argument("--dial-sweep", choices=DIALS, help="calibration: this dial at 5 levels under the first --mode")
+    ap.add_argument("--n-per-person", type=int, default=60)
+    ap.add_argument("--batch", type=int, default=16)
+    ap.add_argument("--max-new-tokens", type=int, default=120)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--smoke", action="store_true", help="Qwen3.5-0.8B, 2 people x 3 turns")
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
+    a = ap.parse_args()
+    if a.smoke:
+        if a.model == "Qwen/Qwen3.5-9B":
+            a.model = "Qwen/Qwen3.5-0.8B"
+        a.n_per_person, a.batch = 3, 3
+    a.out.mkdir(parents=True, exist_ok=True)
+    rng = random.Random(a.seed); torch.manual_seed(a.seed)
+    t0 = time.time()
+    timings = json.load(open(a.out / "run.json"))["timings"] if (a.out / "run.json").exists() else {}  # earlier invocations into the same --out
+
+    tokens = json.load(open(a.corpus / "tokens.json"))
+    test = [json.loads(l) for l in open(a.corpus / "test.jsonl")]
+    turns = sample_turns(test, a.n_per_person, rng)
+    if a.smoke:
+        people = sorted({e["participant"] for e in turns})[:2]
+        turns = [e for e in turns if e["participant"] in people]
+    dials = {r["participant"]: r for r in csv.DictReader(open(a.dials))}
+    cuts = json.load(open(a.cuts))["dial_tercile_cuts"]
+    print(f"{len(turns)} turns from {len({e['participant'] for e in turns})} people", flush=True)
+
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from peft import PeftModel
+    tok_base = AutoTokenizer.from_pretrained(a.model)
+    tok_ad = AutoTokenizer.from_pretrained(a.adapter)
+    dtype = torch.bfloat16 if a.device == "cuda" else torch.float32
+    model = AutoModelForCausalLM.from_pretrained(a.model, dtype=dtype).to(a.device)
+    model.resize_token_embeddings(len(tok_ad))
+    model = PeftModel.from_pretrained(model, a.adapter).eval()
+    new_ids = tok_ad.convert_tokens_to_ids(list(tokens))
+    timings["load_s"] = round(time.time() - t0, 1)
+
+    def settings():
+        """[(dial_setting, system prompt per turn)]: one entry, or five for a sweep."""
+        if not a.dial_sweep:
+            return [(None, {e["participant"]: e["messages"][0]["content"] for e in turns})]
+        cols = {k: np.array([float(r[k]) for r in dials.values() if r[k] not in ("", "nan")]) for k in DIALS}
+        med = {k: float(np.median(v)) for k, v in cols.items()}
+        out = []
+        for pct in LEVELS:
+            d = dict(med); d[a.dial_sweep] = float(np.percentile(cols[a.dial_sweep], pct))
+            sysmsg = persona({k: str(v) for k, v in d.items()}, cuts)
+            out.append(({"dial": a.dial_sweep, "percentile": pct, "value": round(d[a.dial_sweep], 4), "others": {k: round(v, 4) for k, v in med.items() if k != a.dial_sweep}},
+                        collections.defaultdict(lambda s=sysmsg: s)))
+        return out
+
+    train = None
+    modes = [a.mode[0]] if a.dial_sweep else a.mode
+    for mode in modes:
+        t1 = time.time(); rows = []
+        for setting, sysmsgs in settings():
+            msg_lists, fixed = [], None
+            for e in turns:
+                m = [dict(x) for x in e["messages"][:-1]]
+                m[0]["content"] = sysmsgs[e["participant"]]
+                msg_lists.append(m)
+            if mode == "real":
+                texts = [e["messages"][-1]["content"] for e in turns]
+            elif mode == "no-persona":
+                for m in msg_lists:
+                    m[0]["content"] = m[0]["content"].split(PERSONA_SPLIT)[0]
+                texts = generate(model, tok_ad, msg_lists, a)
+            elif mode == "v0":
+                texts = generate(model, tok_ad, msg_lists, a)
+            elif mode == "prompted":
+                if train is None:
+                    train = [json.loads(l) for l in open(a.corpus / "train.jsonl")]
+                    shots = random.Random(a.seed).sample([e for e in train if e["n_words"] >= 5 and e["n_behavior_tokens"] >= 3 and len(e["messages"][-2]["content"].split()) >= 3], 2)
+                for m in msg_lists:
+                    m[0]["content"] = prompted_system(m[0]["content"], tokens, shots)
+                with model.disable_adapter():
+                    texts = generate(model, tok_base, msg_lists, a, suppress=new_ids)
+            elif mode == "two-stage":
+                plain = [[dict(m[0], content=m[0]["content"] + " Reply in plain words only, no markup.")] + m[1:] for m in msg_lists]
+                with model.disable_adapter():
+                    stage1 = generate(model, tok_base, plain, a, suppress=new_ids)
+                fixed = [token_re(tokens).sub("", s).strip() or "mm-hm" for s in stage1]
+                texts = generate(model, tok_ad, msg_lists, a, fixed=fixed, token_ids=new_ids)
+            for j, (e, t) in enumerate(zip(turns, texts)):
+                toks = token_re(tokens).findall(t)
+                rows.append({"participant": e["participant"], "id": f"{e['file_id']}:{e['turn']}", "mode": mode, "dial_setting": setting,
+                             "text": t, "tokens": toks, "n_words": len(token_re(tokens).sub("", t).split()),
+                             **({"stage1_text": fixed[j]} if mode == "two-stage" else {})})
+        name = f"{mode}_sweep_{a.dial_sweep}" if a.dial_sweep else mode
+        with open(a.out / f"{name}.jsonl", "w") as fh:
+            for r in rows:
+                fh.write(json.dumps(r) + "\n")
+        timings[name] = {"seconds": round(time.time() - t1, 1), "turns": len(rows), "s_per_turn": round((time.time() - t1) / max(1, len(rows)), 2)}
+        print(json.dumps({name: timings[name]}), flush=True)
+
+    git = lambda *x: subprocess.run(["git", *x], capture_output=True, text=True).stdout.strip()
+    (a.out / "run.json").write_text(json.dumps({"argv": sys.argv, "args": {k: str(v) for k, v in vars(a).items()}, "model": a.model,
+                                                 "adapter": str(a.adapter), "corpus": str(a.corpus), "commit": git("rev-parse", "HEAD"),
+                                                 "n_turns": len(turns), "n_people": len({e["participant"] for e in turns}),
+                                                 "timings": timings, "seconds": round(time.time() - t0, 1)}, indent=1))
+
+
+if __name__ == "__main__":
+    main()
