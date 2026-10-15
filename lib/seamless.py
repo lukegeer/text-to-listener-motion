@@ -37,3 +37,21 @@ def windows(ms, ann_path, n, rng, kind):
             c = int(rng.choice(ok)) // FPS
             wins.append(("control", c, c + e - s, v))
     return wins
+
+
+def participant(file_id):
+    """P#### without the A/B suffix."""
+    return file_id.split("_")[-1].rstrip("AB")
+
+
+def partner_id(file_id, poses=D / "seamless_pose"):
+    """The other recording of the same interaction (same V_S_I prefix), if fetched."""
+    pre = file_id.rsplit("_", 1)[0]
+    others = [d.name for d in poses.glob(f"{pre}_*") if d.name != file_id]
+    return others[0] if len(others) == 1 else None
+
+
+def words(pose_dir):
+    """Timed words of transcript.jsonl, sorted by start; untimed words dropped."""
+    ws = [w for l in open(pose_dir / "transcript.jsonl") for w in json.loads(l)["words"] if w.get("start") is not None]
+    return sorted(ws, key=lambda w: w["start"])

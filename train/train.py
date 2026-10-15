@@ -1,0 +1,184 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["torch>=2.4", "transformers>=5.0", "peft>=0.21"]
+# ///
+"""v0 LoRA on corpus_v1 (docs/plan.md §3; survey 2026-10-13 items 2 and 3).
+
+Qwen3.5 (text part, AutoModelForCausalLM) + LoRA r16 on all linear layers + the ~20 new token rows
+of <corpus>/tokens.json. Each new input row and output row is set to the mean of the base rows of its
+plain name's sub-words (input rows scaled to the mean norm of the existing rows), then
+  stage 1  --warmup-steps steps with only the new rows trainable (lr --lr-tokens);
+  stage 2  LoRA + new rows, one epoch over train.jsonl (or --max-steps), lr --lr / --lr-tokens.
+Loss on the final assistant message only. Conditioning dropout --cond-dropout blanks the dials in
+the system prompt (keeps the sentence before "This person"); examples flagged text_only have every
+<TOKEN> stripped from their assistant messages. Eval loss on --eval-n val examples every
+--eval-every steps. Saves adapter + new rows + tokenizer to <out>/adapter, log.jsonl, run.json.
+
+    uv run train/train.py --smoke --out <scratch>/smoke          # Qwen3.5-0.8B, 20 steps, this Mac
+    uv run train/train.py --out ~/backbone/runs/v0                # GPU machine, Qwen3.5-9B, bf16
+"""
+import argparse, json, math, random, re, subprocess, sys, time
+from pathlib import Path
+
+import torch
+
+TOKEN_RE = re.compile(r"<[A-Z_]+> ?")
+PERSONA_SPLIT = " This person "
+
+
+def load(path, min_words):
+    return [e for e in map(json.loads, open(path)) if e["n_words"] >= min_words]
+
+
+def encode(tok, ex, rng, cond_dropout, max_len):
+    msgs = [dict(m) for m in ex["messages"]]
+    if rng.random() < cond_dropout:
+        msgs[0]["content"] = msgs[0]["content"].split(PERSONA_SPLIT)[0]
+    if ex.get("text_only"):
+        for m in msgs:
+            if m["role"] == "assistant":
+                m["content"] = TOKEN_RE.sub("", m["content"]).strip()
+    prefix = tok.apply_chat_template(msgs[:-1], tokenize=False, add_generation_prompt=True, enable_thinking=False)
+    p = tok(prefix, add_special_tokens=False).input_ids
+    t = tok(msgs[-1]["content"] + tok.eos_token + "\n", add_special_tokens=False).input_ids
+    if len(p) + len(t) > max_len:
+        return None
+    return p + t, [-100] * len(p) + t
+
+
+def batches(items, size):
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
+
+
+def collate(enc, pad, device):
+    n = max(len(x) for x, _ in enc)
+    ids = torch.full((len(enc), n), pad); lab = torch.full((len(enc), n), -100); att = torch.zeros((len(enc), n), dtype=torch.long)
+    for i, (x, y) in enumerate(enc):
+        ids[i, :len(x)] = torch.tensor(x); lab[i, :len(y)] = torch.tensor(y); att[i, :len(x)] = 1
+    return ids.to(device), lab.to(device), att.to(device)
+
+
+@torch.no_grad()
+def evaluate(model, tok, val, batch, device):
+    model.eval(); tot, n = 0.0, 0
+    for b in batches(val, batch):
+        ids, lab, att = collate(b, tok.pad_token_id, device)
+        k = int((lab != -100).sum())
+        tot += float(model(input_ids=ids, attention_mask=att, labels=lab).loss) * k; n += k
+    model.train()
+    return tot / max(1, n)
+
+
+def init_new_rows(model, tok, tokens, old_rows):
+    """Input and output row of each new token = mean of its plain name's sub-word rows."""
+    emb, head = model.get_input_embeddings().weight, model.get_output_embeddings().weight
+    tied = head.data_ptr() == emb.data_ptr()
+    mean_norm = emb[:old_rows].norm(dim=1).mean()
+    with torch.no_grad():
+        for t, name in tokens.items():
+            ids = tok(name, add_special_tokens=False).input_ids
+            i = tok.convert_tokens_to_ids(t)
+            row = emb[ids].float().mean(0)
+            emb[i] = (row * mean_norm / row.norm()).to(emb.dtype)
+            if not tied:
+                head[i] = head[ids].float().mean(0).to(head.dtype)
+    return tied
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--model", default="Qwen/Qwen3.5-9B")
+    ap.add_argument("--corpus", type=Path, default=Path("~/Documents/research/backbone_data/corpus_v1").expanduser())
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--smoke", action="store_true", help="Qwen3.5-0.8B, 20 steps, tiny eval, on this Mac")
+    ap.add_argument("--rank", type=int, default=16)
+    ap.add_argument("--batch", type=int, default=8)
+    ap.add_argument("--grad-accum", type=int, default=2)
+    ap.add_argument("--lr", type=float, default=2e-4, help="LoRA")
+    ap.add_argument("--lr-tokens", type=float, default=1e-3, help="new token rows")
+    ap.add_argument("--warmup-steps", type=int, default=200, help="stage 1: new rows only")
+    ap.add_argument("--max-steps", type=int, default=0, help="0 = one epoch")
+    ap.add_argument("--eval-every", type=int, default=500)
+    ap.add_argument("--eval-n", type=int, default=500)
+    ap.add_argument("--max-len", type=int, default=1024)
+    ap.add_argument("--min-words", type=int, default=0, help="drop turns shorter than this")
+    ap.add_argument("--cond-dropout", type=float, default=0.15)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
+    ap.add_argument("--no-grad-ckpt", action="store_true")
+    a = ap.parse_args()
+    if a.smoke:
+        if a.model == "Qwen/Qwen3.5-9B":
+            a.model = "Qwen/Qwen3.5-0.8B"
+        a.warmup_steps, a.max_steps, a.eval_every, a.eval_n, a.batch, a.grad_accum, a.max_len = 5, 20, 10, 8, 2, 1, 256
+    a.out.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(a.seed); rng = random.Random(a.seed)
+    t0 = time.time()
+    log = open(a.out / "log.jsonl", "w")
+    say = lambda **kw: (log.write(json.dumps(kw) + "\n"), log.flush(), print(json.dumps(kw), flush=True))
+
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from peft import LoraConfig, get_peft_model
+    tokens = json.load(open(a.corpus / "tokens.json"))
+    tok = AutoTokenizer.from_pretrained(a.model)
+    tok.add_special_tokens({"additional_special_tokens": list(tokens)})
+    dtype = torch.bfloat16 if a.device == "cuda" else torch.float32
+    model = AutoModelForCausalLM.from_pretrained(a.model, dtype=dtype).to(a.device)
+    old_rows = model.get_input_embeddings().weight.shape[0]
+    if len(tok) > old_rows:
+        model.resize_token_embeddings(len(tok))
+    tied = init_new_rows(model, tok, tokens, min(old_rows, tok.convert_tokens_to_ids(next(iter(tokens)))))
+    new_ids = tok.convert_tokens_to_ids(list(tokens))
+    model = get_peft_model(model, LoraConfig(r=a.rank, lora_alpha=2 * a.rank, lora_dropout=0.0, target_modules="all-linear",
+                                             trainable_token_indices={"embed_tokens": new_ids, "lm_head": new_ids}))
+    if not a.no_grad_ckpt:
+        model.gradient_checkpointing_enable(); model.enable_input_require_grads()
+    lora_p = [p for n, p in model.named_parameters() if p.requires_grad and "trainable_tokens" not in n]
+    tok_p = [p for n, p in model.named_parameters() if p.requires_grad and "trainable_tokens" in n]
+    say(event="model", model=a.model, device=a.device, tied_embeddings=tied, new_tokens=len(new_ids),
+        lora_params=sum(p.numel() for p in lora_p), token_params=sum(p.numel() for p in tok_p),
+        total_params=sum(p.numel() for p in model.parameters()))
+
+    train = load(a.corpus / "train.jsonl", a.min_words); rng.shuffle(train)
+    val = load(a.corpus / "val.jsonl", a.min_words); rng.shuffle(val)
+    val_enc = [e for e in (encode(tok, x, random.Random(1), 0.0, a.max_len) for x in val[:a.eval_n]) if e]
+    enc = [e for e in (encode(tok, x, rng, a.cond_dropout, a.max_len) for x in train) if e]
+    say(event="data", train=len(train), train_encoded=len(enc), dropped_too_long=len(train) - len(enc), val_eval=len(val_enc),
+        mean_tokens=round(sum(len(x) for x, _ in enc) / len(enc), 1))
+    steps_total = a.max_steps or math.ceil(len(enc) / (a.batch * a.grad_accum))
+    opt = torch.optim.AdamW([{"params": lora_p, "lr": a.lr}, {"params": tok_p, "lr": a.lr_tokens}], weight_decay=0.0)
+
+    model.train(); step, micro, run_loss = 0, 0, []
+    for p in lora_p:
+        p.requires_grad_(False)  # stage 1
+    say(event="eval", step=0, eval_loss=round(evaluate(model, tok, val_enc, a.batch, a.device), 4))
+    for b in batches(enc, a.batch):
+        if step >= steps_total:
+            break
+        ids, lab, att = collate(b, tok.pad_token_id, a.device)
+        loss = model(input_ids=ids, attention_mask=att, labels=lab).loss
+        (loss / a.grad_accum).backward(); run_loss.append(float(loss.detach())); micro += 1
+        if micro % a.grad_accum:
+            continue
+        torch.nn.utils.clip_grad_norm_([p for p in lora_p + tok_p if p.grad is not None], 1.0)
+        opt.step(); opt.zero_grad(set_to_none=True); step += 1
+        if step == a.warmup_steps:
+            for p in lora_p:
+                p.requires_grad_(True)
+            say(event="stage2", step=step)
+        if step % 10 == 0 or step <= a.warmup_steps or a.smoke:
+            say(event="train", step=step, stage=1 if step <= a.warmup_steps else 2, loss=round(sum(run_loss) / len(run_loss), 4),
+                elapsed_s=round(time.time() - t0, 1)); run_loss = []
+        if step % a.eval_every == 0 or step == steps_total:
+            say(event="eval", step=step, eval_loss=round(evaluate(model, tok, val_enc, a.batch, a.device), 4))
+            model.save_pretrained(a.out / "adapter"); tok.save_pretrained(a.out / "adapter")
+    model.save_pretrained(a.out / "adapter"); tok.save_pretrained(a.out / "adapter")
+    git = lambda *x: subprocess.run(["git", *x], capture_output=True, text=True).stdout.strip()
+    (a.out / "run.json").write_text(json.dumps({"argv": sys.argv, "args": {k: str(v) for k, v in vars(a).items()},
+                                                 "commit": git("rev-parse", "HEAD"), "steps": step, "seconds": round(time.time() - t0, 1)}, indent=1))
+    say(event="done", steps=step, seconds=round(time.time() - t0, 1))
+
+
+if __name__ == "__main__":
+    main()

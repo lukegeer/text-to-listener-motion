@@ -35,26 +35,10 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from lib.seamless import D  # noqa: E402
+from lib.seamless import D, participant, partner_id, words  # noqa: E402
 
 HAND = ("illustrator", "self_contact", "hands_together")
 DIALS = ["gesture_rate", "adaptor_share", "amplitude", "pre_answer_latency_s", "intra_turn_pauses_per_100w"]
-
-
-def participant(file_id):
-    return file_id.split("_")[-1].rstrip("AB")
-
-
-def partner_id(file_id, poses):
-    """The other recording of the same interaction (same V_S_I prefix), if fetched."""
-    pre = file_id.rsplit("_", 1)[0]
-    others = [d.name for d in poses.glob(f"{pre}_*") if d.name != file_id]
-    return others[0] if len(others) == 1 else None
-
-
-def words(pose_dir):
-    ws = [w for l in open(pose_dir / "transcript.jsonl") for w in json.loads(l)["words"] if w.get("start") is not None]
-    return sorted(ws, key=lambda w: w["start"])
 
 
 def pauses_and_latencies(own, partner, pause, turn_gap, min_words):
