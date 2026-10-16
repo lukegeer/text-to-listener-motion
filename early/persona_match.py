@@ -49,7 +49,7 @@ SWEEP_OF = {"gesture_rate": "gesture_rate_per_100w", "adaptor_share": "adaptor_s
             "intra_turn_pauses_per_100w": "pauses_per_100w", "pre_answer_latency_s": "lat_long_share"}
 LABEL = {"gesture_rate_per_100w": "hand tokens per 100 words", "adaptor_share": "adaptor share (0-1)",
          "amplitude_bin": "mean size bin (1-3)", "pauses_per_100w": "pause tokens per 100 words", "lat_long_share": "<LAT_LONG> share"}
-MODE_ORDER = ["v0", "no-persona", "prompted", "two-stage", "real"]
+MODE_ORDER = ["v0", "no-persona", "prompted", "two-stage", "v0b", "no-persona-v0b", "two-stage-v0b", "real"]
 
 
 def parse(text, tok_re):
@@ -210,8 +210,9 @@ def main():
         for ext in ("png", "pdf"):
             fig.savefig(a.out / "figures" / f"persona_match.{ext}")
     if res_cal:
-        fig, axes = plt.subplots(1, len(res_cal), figsize=(3.2 * len(res_cal), 3), squeeze=False)
-        for ax, (name, r), letter in zip(axes[0], res_cal.items(), "abcdefgh"):
+        nr = 2 if len(res_cal) > 4 else 1; nc = -(-len(res_cal) // nr)
+        fig, axes = plt.subplots(nr, nc, figsize=(3.2 * nc, 3 * nr), squeeze=False)
+        for ax, (name, r), letter in zip(axes.flat, res_cal.items(), "abcdefgh"):
             x = np.array(r["commanded_converted"]); y = np.array([np.nan if m is None else m for m in r["measured"]])
             ax.plot(x, y, "o-", label="measured")
             if r["unit_note"] == "same unit" or r["dial"] == "gesture_rate":
