@@ -184,7 +184,7 @@ def main():
                          else "commanded in seconds, measured as the <LAT_LONG> share" if dial == "pre_answer_latency_s" else "same unit"}
     if cal:
         with open(a.out / "tables" / "calibration.csv", "w", newline="") as fh:
-            w = csv.DictWriter(fh, fieldnames=list(cal[0])); w.writeheader(); w.writerows(cal)
+            w = csv.DictWriter(fh, fieldnames=list(dict.fromkeys(k for r in cal for k in r))); w.writeheader(); w.writerows(cal)
 
     # figures
     import matplotlib
