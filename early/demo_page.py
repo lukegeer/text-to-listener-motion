@@ -130,7 +130,7 @@ h1{font-size:36px;margin:0 0 8px}h2{font-size:30px;margin:28px 0 8px;border-top:
 #side img{width:100%;image-rendering:auto}#clipname{font-size:22px;margin-top:8px}#clipmeta{font-size:18px;color:#555}
 .dials{display:grid;grid-template-columns:1fr 1fr;gap:16px 40px}.dial label{font-weight:bold}.dial input{width:100%}
 .ticks{display:flex;justify-content:space-between;font-size:16px;color:#333}.ticks span{width:19%;text-align:center}
-.turn{margin:14px 0;padding:10px 14px;border-left:6px solid #ccc}.partner{color:#666;font-size:22px}.patient{margin-top:4px}
+.turn{margin:14px 0;padding:10px 14px;border-left:6px solid #ccc}.partner{color:#666;font-size:22px}.reply{margin-top:4px}
 .chip{display:inline-block;border-radius:14px;padding:1px 12px;margin:2px 3px;font-size:19px;cursor:pointer;border:2px solid transparent;vertical-align:middle}
 .chip.beh{background:#cfe3ff;border-color:#2b6cb0}.chip.beh:hover{background:#2b6cb0;color:#fff}.chip.pause{background:#eee;color:#000;letter-spacing:2px}
 .chip.lat{background:#f3ecd2;font-size:16px}.chip.end{background:none;color:#aaa;font-size:14px;padding:0 4px}
@@ -141,7 +141,7 @@ footer{margin-top:40px;border-top:3px solid #000;padding-top:10px;font-size:18px
 JS = """const D=DATA;const S=document.getElementById('side');let last={};
 function chips(segs){return segs.map(s=>'t'in s?' '+esc(s.t)+' ':`<span class="chip ${s.f?'beh':s.k}" ${s.f?`data-f="${s.f}"`:''}>${esc(s.c)}</span>`).join('')}
 function esc(x){return x.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))}
-function turn(p,segs){return `<div class="turn"><div class="partner">${esc(p)}</div><div class="patient">${chips(segs)}</div></div>`}
+function turn(p,segs){return `<div class="turn"><div class="partner">${esc(p)}</div><div class="reply">${chips(segs)}</div></div>`}
 function showDial(d){const i=+document.getElementById('sl_'+d).value;const L=D.sweeps[d].levels[i];
 document.getElementById('dialtitle').textContent=`${D.sweeps[d].name} at the ${L.pct}th percentile (${L.label}); the other three dials at their median`;
 document.getElementById('dialturns').innerHTML=D.sweeps[d].turns[i].map(t=>turn(t.p,t.s)).join('')}
@@ -221,7 +221,7 @@ def build(a):
     page = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>backbone demo, {a.date}</title><style>{CSS}</style></head><body>
 <div id="main">
 <h1>One stream: words, pauses and body movements</h1>
-<div class="sub">Grey line: what the conversation partner just said. Below it: the generated patient turn. Blue chips are body movements (click one to see a real clip of that movement on the right); grey &hellip; chips are pauses.</div>
+<div class="sub">Grey line: what the conversation partner just said. Below it, the generated reply. Blue chips are body movements (click one to see a real clip of that movement on the right); grey &hellip; chips are pauses.</div>
 <h2>1. Turn one dial</h2>
 <div class="dials">{sliders}</div>
 <div class="sub" id="dialtitle"></div>
