@@ -317,7 +317,7 @@ def main():
     axes[0].set_title(f"(a) n = {len(rates)} recordings, median {np.median(rates):.1f}", loc="left")
     axes[1].bar(range(len(FAMILY)), [100 * tok_counts[v] / n_words for v in FAMILY.values()])
     axes[1].set_xticks(range(len(FAMILY)), [k.replace("_", "\n") for k in FAMILY], fontsize=7)
-    axes[1].set_ylabel("family tokens per 100 words"); axes[1].set_title("(b) whole corpus", loc="left")
+    axes[1].set_ylabel(("cluster" if a.codebook else "family") + " tokens per 100 words"); axes[1].set_title("(b) whole corpus", loc="left")
     fig.tight_layout()
     for ext in ("png", "pdf"):
         fig.savefig(a.out / "figures" / f"tokens_per_100_words.{ext}")
