@@ -9,7 +9,9 @@ of <corpus>/tokens.json. Each new input row and output row is set to the mean of
 plain name's sub-words (input rows scaled to the mean norm of the existing rows), then
   stage 1  --warmup-steps steps with only the new rows trainable (lr --lr-tokens);
   stage 2  LoRA + new rows, --epochs passes over train.jsonl (or --max-steps), lr --lr / --lr-tokens.
-Loss on the final assistant message only (--behavior-weight w > 1 counts the new-token targets w times in the cross entropy). Conditioning dropout --cond-dropout blanks the dials in
+Loss on the final assistant message only (--behavior-weight w > 1 counts the new-token targets w times in the cross entropy;
+--insert-only trains the separate motion model: at each position the softmax runs over the given next word piece and the behavior tokens only, so
+the model learns where tokens go in text it did not write and never learns the words; the eval loss stays the plain one, a monitor only). Conditioning dropout --cond-dropout blanks the dials in
 the system prompt (keeps the sentence before "This person"); examples flagged text_only have every
 <TOKEN> stripped from their assistant messages. Eval loss on --eval-n val examples every
 --eval-every steps. Saves adapter + new rows + tokenizer to <out>/adapter, log.jsonl, run.json.
@@ -106,6 +108,7 @@ def main():
     ap.add_argument("--min-words", type=int, default=0, help="drop turns shorter than this")
     ap.add_argument("--cond-dropout", type=float, default=0.15)
     ap.add_argument("--behavior-weight", type=float, default=1.0, help="loss weight on the new-token positions (1 = plain cross entropy)")
+    ap.add_argument("--insert-only", action="store_true", help="the separate motion model: at every assistant position the choice is only between the given next word piece and the behavior tokens, so the words are never learned, only where the tokens go")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
     ap.add_argument("--no-grad-ckpt", action="store_true")
@@ -160,7 +163,14 @@ def main():
         if step >= steps_total:
             break
         ids, lab, att = collate(b, tok.pad_token_id, a.device)
-        if a.behavior_weight == 1.0:
+        if a.insert_only:  # softmax restricted to {next word piece} + behavior tokens, the decode-time choice of the inserter
+            logits = model(input_ids=ids, attention_mask=att).logits[:, :-1].float(); tgt = lab[:, 1:]
+            valid = tgt != -100; t = tgt.clamp(min=0)
+            lt = logits.gather(-1, t[..., None])[..., 0]
+            extra = torch.where(torch.isin(t, new_ids_t), torch.full_like(lt, float("-inf")), lt)  # the word piece joins the set unless the target is itself a token
+            denom = torch.logsumexp(torch.cat([logits[..., new_ids_t], extra[..., None]], -1), -1)
+            loss = ((denom - lt) * valid).sum() / valid.sum().clamp(min=1)
+        elif a.behavior_weight == 1.0:
             loss = model(input_ids=ids, attention_mask=att, labels=lab).loss
         else:  # weighted cross entropy, behavior-token targets count --behavior-weight times
             logits = model(input_ids=ids, attention_mask=att).logits[:, :-1].float(); tgt = lab[:, 1:]
