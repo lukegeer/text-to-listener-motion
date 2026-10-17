@@ -20,6 +20,9 @@ For every test participant (41), --n-per-person turns sampled with seed 0 (turns
 --dial-sweep <dial> instead generates the same turns under the first --mode with that dial at its
 5th / 25th / 50th / 75th / 95th percentile over participants (dials_per_participant.csv), the other
 dials at their median, system prompt from build_corpus.persona (calibration, plan §5.2).
+--token-bias <float> adds that constant to the logits of the five family tokens (<ILLUSTRATOR> <SELF_CONTACT>
+<HANDS_TOGETHER> <POSTURE> <HEAD>) at every step of the adapter modes v0 and no-persona (plan.md "Control",
+the logit-bias backstop); --split val generates the val people instead of the test people (for choosing it).
 Sampling: temperature 0.7, top-p 0.9, max 120 new tokens, batched with left padding. Thinking off.
 Outputs under --out: <mode>.jsonl (participant, example id, mode, dial_setting, text, tokens, n_words),
 <mode>_sweep_<dial>.jsonl, run.json (model, adapter, commit, timings per mode).
@@ -41,6 +44,7 @@ PERSONA_SPLIT = " This person "
 DIALS = ["gesture_rate", "adaptor_share", "amplitude", "pre_answer_latency_s", "intra_turn_pauses_per_100w"]
 LEVELS = [5, 25, 50, 75, 95]
 MODES = ["v0", "no-persona", "prompted", "two-stage", "real"]
+FAMILY = ["<ILLUSTRATOR>", "<SELF_CONTACT>", "<HANDS_TOGETHER>", "<POSTURE>", "<HEAD>"]
 CHAT_SPECIAL = re.compile(r"<\|[^|]*\|>")
 
 
@@ -104,11 +108,23 @@ class FixedText:
         return scores + mask
 
 
+class TokenBias:
+    """Adds a constant to the logits of the given token ids at every step."""
+
+    def __init__(self, ids, value):
+        self.ids, self.value = torch.tensor(ids), value
+
+    def __call__(self, input_ids, scores):
+        scores[:, self.ids] += self.value
+        return scores
+
+
 @torch.no_grad()
-def generate(model, tok, msg_lists, a, fixed=None, token_ids=None, suppress=None):
-    """Batched generation; returns one decoded string per message list, in order."""
+def generate(model, tok, msg_lists, a, fixed=None, token_ids=None, suppress=None, bias=None, prefill=""):
+    """Batched generation; returns one decoded string per message list, in order. prefill is text the
+    assistant turn starts with (the forced feeling line); it is part of the returned string."""
     tok.padding_side = "left"
-    prompts = [tok.apply_chat_template(m, tokenize=False, add_generation_prompt=True, enable_thinking=False) for m in msg_lists]
+    prompts = [tok.apply_chat_template(m, tokenize=False, add_generation_prompt=True, enable_thinking=False) + prefill for m in msg_lists]
     order = sorted(range(len(prompts)), key=lambda i: len(prompts[i]))
     out = [None] * len(prompts)
     for s in range(0, len(order), a.batch):
@@ -121,12 +137,14 @@ def generate(model, tok, msg_lists, a, fixed=None, token_ids=None, suppress=None
             kw["max_new_tokens"] = max(len(t) for t in texts) + a.max_new_tokens
         if suppress:
             kw["suppress_tokens"] = suppress
+        if bias:
+            kw.setdefault("logits_processor", []).append(TokenBias(*bias))
         gen = model.generate(**enc, **kw)[:, enc.input_ids.shape[1]:]
         for i, g in zip(idx, gen):
             g = g.tolist()
             if tok.eos_token_id in g:
                 g = g[:g.index(tok.eos_token_id)]
-            out[i] = CHAT_SPECIAL.sub("", tok.decode(g, skip_special_tokens=False)).strip()
+            out[i] = (prefill + CHAT_SPECIAL.sub("", tok.decode(g, skip_special_tokens=False))).strip()
     return out
 
 
@@ -141,6 +159,9 @@ def main():
     ap.add_argument("--mode", nargs="+", default=MODES, choices=MODES)
     ap.add_argument("--dial-sweep", choices=DIALS, help="calibration: this dial at 5 levels under the first --mode")
     ap.add_argument("--n-per-person", type=int, default=60)
+    ap.add_argument("--split", default="test", choices=["test", "val"], help="which corpus people to generate")
+    ap.add_argument("--token-bias", type=float, default=0.0, help="logit bias on the five family tokens in the v0 and no-persona modes")
+    ap.add_argument("--feeling", help="force the assistant turn to start with 'feeling: The participant was <this>' in the v0 and no-persona modes (the emotion test); 'none' is the unforced control under the same file naming")
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--max-new-tokens", type=int, default=120)
     ap.add_argument("--seed", type=int, default=0)
@@ -158,7 +179,7 @@ def main():
     timings = json.load(open(a.out / "run.json"))["timings"] if (a.out / "run.json").exists() else {}  # earlier invocations into the same --out
 
     tokens = json.load(open(a.corpus / "tokens.json"))
-    test = [json.loads(l) for l in open(a.corpus / "test.jsonl")]
+    test = [json.loads(l) for l in open(a.corpus / f"{a.split}.jsonl")]
     turns = sample_turns(test, a.n_per_person, rng)
     if a.smoke:
         people = sorted({e["participant"] for e in turns})[:2]
@@ -176,6 +197,8 @@ def main():
     model.resize_token_embeddings(len(tok_ad))
     model = PeftModel.from_pretrained(model, a.adapter).eval()
     new_ids = tok_ad.convert_tokens_to_ids(list(tokens))
+    bias = (tok_ad.convert_tokens_to_ids(FAMILY), a.token_bias) if a.token_bias else None
+    prefill = "" if not a.feeling else "" if a.feeling == "none" else f"feeling: The participant was {a.feeling}\n"
     timings["load_s"] = round(time.time() - t0, 1)
 
     def settings():
@@ -207,9 +230,9 @@ def main():
             elif mode == "no-persona":
                 for m in msg_lists:
                     m[0]["content"] = m[0]["content"].split(PERSONA_SPLIT)[0]
-                texts = generate(model, tok_ad, msg_lists, a)
+                texts = generate(model, tok_ad, msg_lists, a, bias=bias, prefill=prefill)
             elif mode == "v0":
-                texts = generate(model, tok_ad, msg_lists, a)
+                texts = generate(model, tok_ad, msg_lists, a, bias=bias, prefill=prefill)
             elif mode == "prompted":
                 if train is None:
                     train = [json.loads(l) for l in open(a.corpus / "train.jsonl")]
@@ -226,10 +249,12 @@ def main():
                 texts = generate(model, tok_ad, msg_lists, a, fixed=fixed, token_ids=new_ids)
             for j, (e, t) in enumerate(zip(turns, texts)):
                 toks = token_re(tokens).findall(t)
-                rows.append({"participant": e["participant"], "id": f"{e['file_id']}:{e['turn']}", "mode": mode, "dial_setting": setting,
+                rows.append({"participant": e["participant"], "id": f"{e['file_id']}:{e['turn']}", "mode": mode, "dial_setting": setting, "token_bias": a.token_bias, "feeling": a.feeling,
                              "text": t, "tokens": toks, "n_words": len(token_re(tokens).sub("", t).split()),
                              **({"stage1_text": fixed[j]} if mode == "two-stage" else {})})
         name = f"{mode}_sweep_{a.dial_sweep}" if a.dial_sweep else mode
+        if a.feeling:
+            name += "_feeling_" + re.sub(r"[^a-z]+", "_", a.feeling.lower()).strip("_")
         with open(a.out / f"{name}.jsonl", "w") as fh:
             for r in rows:
                 fh.write(json.dumps(r) + "\n")

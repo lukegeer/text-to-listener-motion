@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from lib.seamless import D  # noqa: E402
 
 FAMILY = ("<ILLUSTRATOR>", "<SELF_CONTACT>", "<HANDS_TOGETHER>", "<POSTURE>", "<HEAD>")
-MODE_ORDER = ["v0", "no-persona", "prompted", "two-stage", "v0b", "no-persona-v0b", "two-stage-v0b", "real"]
+MODE_ORDER = ["v0", "no-persona", "prompted", "two-stage", "v0b", "no-persona-v0b", "two-stage-v0b", "v0b-bias", "no-persona-v0b-bias", "real"]
 PERSONA_SPLIT = " This person "
 
 

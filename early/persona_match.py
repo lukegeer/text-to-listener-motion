@@ -49,7 +49,7 @@ SWEEP_OF = {"gesture_rate": "gesture_rate_per_100w", "adaptor_share": "adaptor_s
             "intra_turn_pauses_per_100w": "pauses_per_100w", "pre_answer_latency_s": "lat_long_share"}
 LABEL = {"gesture_rate_per_100w": "hand tokens per 100 words", "adaptor_share": "adaptor share (0-1)",
          "amplitude_bin": "mean size bin (1-3)", "pauses_per_100w": "pause tokens per 100 words", "lat_long_share": "<LAT_LONG> share"}
-MODE_ORDER = ["v0", "no-persona", "prompted", "two-stage", "v0b", "no-persona-v0b", "two-stage-v0b", "real"]
+MODE_ORDER = ["v0", "no-persona", "prompted", "two-stage", "v0b", "no-persona-v0b", "two-stage-v0b", "v0b-bias", "no-persona-v0b-bias", "real"]
 
 
 def parse(text, tok_re):
@@ -210,9 +210,9 @@ def main():
         for ext in ("png", "pdf"):
             fig.savefig(a.out / "figures" / f"persona_match.{ext}")
     if res_cal:
-        nr = 2 if len(res_cal) > 4 else 1; nc = -(-len(res_cal) // nr)
+        nc = min(4, len(res_cal)); nr = -(-len(res_cal) // nc)
         fig, axes = plt.subplots(nr, nc, figsize=(3.2 * nc, 3 * nr), squeeze=False)
-        for ax, (name, r), letter in zip(axes.flat, res_cal.items(), "abcdefgh"):
+        for ax, (name, r), letter in zip(axes.flat, res_cal.items(), "abcdefghijklmnop"):
             x = np.array(r["commanded_converted"]); y = np.array([np.nan if m is None else m for m in r["measured"]])
             ax.plot(x, y, "o-", label="measured")
             if r["unit_note"] == "same unit" or r["dial"] == "gesture_rate":
@@ -226,6 +226,8 @@ def main():
     res = {"n_people": len(people), "people": people, "modes": res_modes, "calibration": res_cal, "between_person_sd": {k: round(v, 4) for k, v in bsd.items()},
            "between_person_sd_source": bsd_source, "median_words_per_speaking_min": round(med_wpm, 2), "floor": "no-persona", "ceiling": "real",
            "seconds": round(time.time() - t0, 1)}
+    if (a.out / "results.json").exists():  # keep keys other scripts wrote (train_curve, loops, bias_calibration)
+        res = {**json.load(open(a.out / "results.json")), **res}
     (a.out / "results.json").write_text(json.dumps(res, indent=1))
     git = lambda *x: subprocess.run(["git", *x], capture_output=True, text=True).stdout.strip()
     gen_run = a.gen / "run.json"
