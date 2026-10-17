@@ -264,6 +264,7 @@ def main():
                 i = idx[np.argmin(w["dtr"][idx])]
                 wr.writerow([c, n_tr_c[c], majority.get(c, ""), tr_rows[i]["file_id"], tr_rows[i]["start_s"], tr_rows[i]["end_s"], round(float(w["dtr"][i]), 3)])
 
+    stream = "whole body" if a.part == "whole" else f"{a.part} stream"
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -272,12 +273,12 @@ def main():
     fig, axs = plt.subplots(1, 2, figsize=(7, 2.6))
     for ax, key, ylabel in ((axs[0], "weighted_purity", "purity (share of the top category among anchor votes)"),
                             (axs[1], "majority_match_test", "majority match, test units (share)")):
-        ax.plot(ks, [res["sets"][f"whole_k{k}"][key] for k in ks], "o-", label="whole body")
+        ax.plot(ks, [res["sets"][f"whole_k{k}"][key] for k in ks], "o-", label=stream)
         if part_cols:
             ax.plot(ks, [res["sets"][f"perpart_k{k}"][key] for k in ks], "s-", label="per part (triple)")
             for p in PARTS:
                 ax.plot(ks, [res["sets"][f"perpart_k{k}"]["parts"][p][key] for k in ks], ":", lw=0.8, label=f"{p} only")
-        ax.set_xlabel("k (clusters, whole body) or 3 x k/3 (per part)"); ax.set_ylabel(ylabel); ax.set_xticks(ks); ax.set_ylim(0, 1)
+        ax.set_xlabel(f"k (clusters, {stream})" + (" or 3 x k/3 (per part)" if part_cols else "")); ax.set_ylabel(ylabel); ax.set_xticks(ks); ax.set_ylim(0, 1)
     axs[0].legend(); axs[0].set_title("a", loc="left", fontweight="bold"); axs[1].set_title("b", loc="left", fontweight="bold")
     fig.tight_layout()
     for ext in ("png", "pdf"):
@@ -287,7 +288,7 @@ def main():
         fig, axs = plt.subplots(1, 2, figsize=(7, 2.6))
         sizes = sorted(ref["whole"][3].values(), reverse=True)
         axs[0].bar(range(len(sizes)), sizes, width=1.0)
-        axs[0].set_xlabel("whole body cluster (sorted)"); axs[0].set_ylabel("train units"); axs[0].set_yscale("log")
+        axs[0].set_xlabel(f"{stream} cluster (sorted)"); axs[0].set_ylabel("train units"); axs[0].set_yscale("log")
         if "perpart" in ref:
             comp, parts_c = ref["perpart"]
             sizes = sorted(comp.values(), reverse=True)
