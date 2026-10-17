@@ -132,7 +132,7 @@ def main():
     t0 = time.time(); rng = random.Random(a.seed)
 
     tokens = json.load(open(a.corpus / "tokens.json")); vocab = set(tokens)
-    choice = [t for t in a.choice_set if t in vocab]
+    choice = [t for t in a.choice_set if t in vocab] or sorted(t for t in vocab if t.startswith("<C"))  # codebook corpus: every cluster token
     test = [e for e in map(json.loads, open(a.corpus / f"{a.split}.jsonl")) if e["n_words"] >= a.min_words and e["n_behavior_tokens"] > 0]
     if a.n_per_person:
         by = collections.defaultdict(list)

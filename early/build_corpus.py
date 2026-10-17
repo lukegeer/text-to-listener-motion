@@ -148,6 +148,7 @@ def main():
     ap.add_argument("--dials", type=Path, default=Path(__file__).resolve().parents[2] / "docs/reports/2026-10-13-dials/tables/dials_per_participant.csv")
     ap.add_argument("--windows", type=Path, default=D / "seamless_windows" / "windows.csv")
     ap.add_argument("--corpus-dir", type=Path, default=D / "corpus_v1")
+    ap.add_argument("--codebook", type=Path, help="corpus v2: a units_clusters_*.csv from cluster_codebook.py; its units replace the family events, one token <Cnnn> per cluster (named by the cluster's majority human label), units flagged unlabeled are skipped, no side, size or target tokens")
     ap.add_argument("--pause-short", type=float, default=0.25, help="s; gap >= this is <PAUSE_SHORT>")
     ap.add_argument("--pause-long", type=float, default=0.6, help="s; gap > this is <PAUSE_LONG>")
     ap.add_argument("--turn-gap", type=float, default=2.0, help="a gap over this many seconds ends an own turn")
@@ -160,6 +161,20 @@ def main():
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--smoke", action="store_true", help="10 recordings only")
     a = ap.parse_args()
+    codebook = collections.defaultdict(list)
+    if a.codebook:
+        global FAMILY, HAND, TOKENS
+        names = {}
+        for r in csv.DictReader(open(a.codebook)):
+            if r["unlabeled"] == "1":
+                continue
+            c = int(r["cluster"]); names.setdefault(c, r["majority"])
+            codebook[r["file_id"]].append({"start": float(r["start_s"]), "end": float(r["end_s"]), "family": f"C{c:03d}", "side": "", "size_bin": "", "target": ""})
+        FAMILY = {f"C{c:03d}": f"<C{c:03d}>" for c in sorted(names)}
+        HAND = ()
+        TOKENS = {k: v for k, v in TOKENS.items() if k.startswith(("<LAT_", "<PAUSE_"))}
+        TOKENS.update({f"<C{c:03d}>": (names[c].lower().replace("_", " ") + f" movement {c}") if names[c] else f"movement {c}" for c in sorted(names)})
+        TOKENS["<END_B>"] = "movement ends"
     t0 = time.time()
     for sub in ("figures", "tables"):
         (a.out / sub).mkdir(parents=True, exist_ok=True)
@@ -193,9 +208,12 @@ def main():
     for f in recs:
         pd = a.poses / f
         ev = []
-        for e in csv.DictReader(open(a.events_dir / f"{f}.csv")):
-            ev.append({"start": float(e["start_s"]), "end": float(e["end_s"]), "family": e["family"],
-                       "side": e["side"], "size_bin": e["size_bin"], "target": e["target"]})
+        if a.codebook:
+            ev = codebook.get(f, [])
+        else:
+            for e in csv.DictReader(open(a.events_dir / f"{f}.csv")):
+                ev.append({"start": float(e["start_s"]), "end": float(e["end_s"]), "family": e["family"],
+                           "side": e["side"], "size_bin": e["size_bin"], "target": e["target"]})
         feel = [json.loads(l) for l in open(a.feelings / f"{f}.json")] if (a.feelings / f"{f}.json").exists() else []
         pid = partner_id(f, a.poses)
         has_partner = pid is not None and (a.poses / pid / "transcript.jsonl").exists()

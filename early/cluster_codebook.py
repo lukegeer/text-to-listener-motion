@@ -229,10 +229,16 @@ def main():
         print(f"k={k}: whole purity {res['sets'][f'whole_k{k}']['weighted_purity']} match test {res['sets'][f'whole_k{k}']['majority_match_test']}"
               + (f"; perpart purity {m['weighted_purity']} match test {m['majority_match_test']}" if part_cols else "") + f" ({time.time() - t0:.0f} s)", flush=True)
 
-    # prototypes for the whole set at k_ref
+    # prototypes for the whole set at k_ref, and every unit's cluster id (the corpus v2 labels)
     if "whole" in ref:
         w, votes, majority, n_tr_c = ref["whole"]
         tr_rows = [r for r, t in zip(rows, is_tr) if t]
+        lab_all = np.zeros(len(rows), int); lab_all[is_tr] = w["lab_tr"]; lab_all[~is_tr] = w["lab_te"]
+        unl_all = np.zeros(len(rows), bool); unl_all[~is_tr] = w["unlabeled_te"]
+        with open(a.units_dir / f"units_clusters_{Path(a.features).stem}_k{a.k_ref}.csv", "w", newline="") as fh:
+            wr = csv.writer(fh); wr.writerow(["unit", "file_id", "participant", "split", "start_s", "end_s", "cluster", "unlabeled", "majority"])
+            for i, r in enumerate(rows):
+                wr.writerow([i, r["file_id"], r["participant"], r["split"], r["start_s"], r["end_s"], int(lab_all[i]), int(unl_all[i]), majority.get(int(lab_all[i]), "")])
         with open(a.out / "tables" / f"prototypes_whole_k{a.k_ref}.csv", "w", newline="") as fh:
             wr = csv.writer(fh); wr.writerow(["cluster", "n_train", "majority", "file_id", "start_s", "end_s", "distance"])
             for c in range(a.k_ref):

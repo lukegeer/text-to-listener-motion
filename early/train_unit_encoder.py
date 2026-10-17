@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["numpy", "torch>=2.4"]
+# dependencies = ["numpy", "torch>=2.4", "matplotlib"]
 # ///
 """Learned movement description for the codebook (plan 2026-10-16-codebook step 2).
 
@@ -66,17 +66,22 @@ def prep(a, rows):
     return frames, cats
 
 
-def knn_match(Etr, cats_tr, Ete, cats_te, k=10):
-    """Share of test anchored units whose k nearest anchored train units vote one of its categories."""
+def knn_match(Etr, cats_tr, Ete, cats_te, k=10, per_category=False):
+    """Share of test anchored units whose k nearest anchored train units vote one of its categories.
+    per_category: also return {category: (n_test, share of its test units with the category among the top 3 votes)}."""
     import torch
     A = torch.tensor(Etr); B = torch.tensor(Ete)
     A = A / A.norm(dim=1, keepdim=True).clamp_min(1e-6); B = B / B.norm(dim=1, keepdim=True).clamp_min(1e-6)
     nn = (B @ A.T).topk(k, dim=1).indices.numpy()
-    hit = 0
+    hit, tot_c, hit_c = 0, collections.Counter(), collections.Counter()
     for i, row in enumerate(nn):
         votes = collections.Counter(c for j in row for c in cats_tr[j])
         hit += bool(votes) and votes.most_common(1)[0][0] in cats_te[i]
-    return hit / max(1, len(cats_te))
+        top3 = {c for c, _ in votes.most_common(3)}
+        for c in cats_te[i]:
+            tot_c[c] += 1; hit_c[c] += c in top3
+    m = hit / max(1, len(cats_te))
+    return (m, {c: (tot_c[c], hit_c[c] / tot_c[c]) for c in tot_c}) if per_category else m
 
 
 def train(a, frames, cats, is_tr, X94):
@@ -158,7 +163,24 @@ def train(a, frames, cats, is_tr, X94):
         if m > best:
             best, best_state, best_E, best_ep = m, {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}, E, ep
     torch.save(dict(state=best_state, args={k: str(v) for k, v in vars(a).items()}, categories=cat_list), a.out / "encoder.pt")
-    np.save(a.units_dir / "units_embed.npy", best_E.astype(np.float32))
+    np.save(a.units_dir / a.embed_name, best_E.astype(np.float32))
+    ctr, cte = [cats[i] for i in anch_tr], [cats[i] for i in anch_te]
+    _, pc_e = knn_match(best_E[anch_tr], ctr, best_E[anch_te], cte, per_category=True)
+    _, pc_f = knn_match(X94[anch_tr], ctr, X94[anch_te], cte, per_category=True)
+    (a.out / "tables").mkdir(exist_ok=True)
+    with open(a.out / "tables" / "per_category.csv", "w", newline="") as f:
+        w = csv.writer(f); w.writerow(["category", "n_test", "top3_recall_embed", "top3_recall_94_features"])
+        for c, (nt, r) in sorted(pc_e.items(), key=lambda kv: -kv[1][0]):
+            w.writerow([c, nt, round(r, 3), round(pc_f[c][1], 3)])
+    import matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt
+    plt.style.use(Path(__file__).resolve().parents[1] / "lib" / "style.mplstyle")
+    cs = [c for c, (nt, _) in sorted(pc_e.items(), key=lambda kv: -kv[1][0]) if nt >= 20]
+    fig, ax = plt.subplots(figsize=(7, 3)); x = np.arange(len(cs))
+    ax.bar(x - 0.2, [pc_f[c][1] for c in cs], 0.4, label="94 hand-built features"); ax.bar(x + 0.2, [pc_e[c][1] for c in cs], 0.4, label="learned description")
+    ax.set_xticks(x, [f"{c.lower().replace('_', ' ')}\n{pc_e[c][0]}" for c in cs], rotation=90, fontsize=6); ax.set_ylabel("share of held-out units with the\ncategory among the top 3 neighbor votes"); ax.legend(frameon=False)
+    (a.out / "figures").mkdir(exist_ok=True)
+    for ext in ("png", "pdf"):
+        fig.savefig(a.out / "figures" / f"per_category.{ext}", bbox_inches="tight")
     return dict(units=n, anchored_train=len(anch_tr), anchored_test=len(anch_te), categories=len(cat_list), knn_match_94_features=round(base94, 4),
                 knn_match_embed_best=round(best, 4), best_epoch=best_ep, epochs=a.epochs, steps=step, seconds=round(time.time() - t0, 1),
                 params=sum(p.numel() for p in model.parameters()))
@@ -176,6 +198,7 @@ def main():
     ap.add_argument("--batch", type=int, default=192); ap.add_argument("--batch-anchored", type=int, default=64)
     ap.add_argument("--epochs", type=int, default=30); ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--embed-name", default="units_embed.npy", help="file name of the embedding written into --units-dir")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--smoke", action="store_true", help="2,000 units, 2 epochs")
     ap.add_argument("--device", default=None)
