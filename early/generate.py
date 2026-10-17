@@ -81,11 +81,16 @@ def prompted_system(dials_sentence, tokens, shots):
 
 class FixedText:
     """Logits mask for the two-stage insertion pass: next fixed-text piece or any behavior token; EOS when spent.
-    At most max_run tokens in a row (ponytail: a real turn never has more than a handful between two words)."""
+    At most max_run tokens between two words, never the same token twice in a run, latency tokens only at the start."""
 
-    def __init__(self, texts, token_ids, eos, prompt_len, max_run=8):
+    def __init__(self, texts, token_ids, eos, prompt_len, max_run=2, lat_ids=()):
         self.texts, self.token_ids, self.eos, self.prompt_len, self.max_run = texts, torch.tensor(token_ids), eos, prompt_len, max_run
-        self.tok_set = set(token_ids)
+        self.tok_set = set(token_ids); self.lat_ids = set(lat_ids)
+
+    def allowed(self, gen, run):
+        """Behavior tokens still allowed at this step: none already in the current run, latency tokens only first."""
+        used = set(gen[len(gen) - run:]) if run else set()
+        return [t for t in self.token_ids.tolist() if t not in used and (not gen or t not in self.lat_ids)]
 
     def __call__(self, input_ids, scores):
         mask = torch.full_like(scores, float("-inf"))
@@ -100,11 +105,11 @@ class FixedText:
             elif k < len(self.texts[i]):
                 mask[i, self.texts[i][k]] = 0
                 if run < self.max_run:
-                    mask[i, self.token_ids] = 0
+                    mask[i, self.allowed(gen, run)] = 0
             else:
                 mask[i, self.eos] = 0
                 if run < self.max_run:
-                    mask[i, self.token_ids] = 0
+                    mask[i, self.allowed(gen, run)] = 0
         return scores + mask
 
 
@@ -133,7 +138,7 @@ def generate(model, tok, msg_lists, a, fixed=None, token_ids=None, suppress=None
         kw = dict(do_sample=True, temperature=0.7, top_p=0.9, max_new_tokens=a.max_new_tokens, pad_token_id=tok.pad_token_id)
         if fixed is not None:
             texts = [tok(" " + fixed[i], add_special_tokens=False).input_ids for i in idx]
-            kw["logits_processor"] = [FixedText(texts, token_ids, tok.eos_token_id, enc.input_ids.shape[1])]
+            kw["logits_processor"] = [FixedText(texts, token_ids, tok.eos_token_id, enc.input_ids.shape[1], lat_ids=[t for t in token_ids if tok.convert_ids_to_tokens(t).startswith("<LAT_")])]
             kw["max_new_tokens"] = max(len(t) for t in texts) + a.max_new_tokens
         if suppress:
             kw["suppress_tokens"] = suppress
@@ -162,6 +167,7 @@ def main():
     ap.add_argument("--split", default="test", choices=["test", "val"], help="which corpus people to generate")
     ap.add_argument("--token-bias", type=float, default=0.0, help="logit bias on the five family tokens in the v0 and no-persona modes")
     ap.add_argument("--feeling", help="force the assistant turn to start with 'feeling: The participant was <this>' in the v0 and no-persona modes (the emotion test); 'none' is the unforced control under the same file naming")
+    ap.add_argument("--text-model", help="two-stage: a separate base model writes the words (stage 1) instead of the adapter's base with the adapter off; its output file is two-stage-<short name>.jsonl")
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--max-new-tokens", type=int, default=120)
     ap.add_argument("--seed", type=int, default=0)
@@ -215,7 +221,7 @@ def main():
                         collections.defaultdict(lambda s=sysmsg: s)))
         return out
 
-    train = None
+    train = None; text_model = text_tok = None
     modes = [a.mode[0]] if a.dial_sweep else a.mode
     for mode in modes:
         t1 = time.time(); rows = []
@@ -242,9 +248,14 @@ def main():
                 with model.disable_adapter():
                     texts = generate(model, tok_base, msg_lists, a, suppress=new_ids)
             elif mode == "two-stage":
-                plain = [[dict(m[0], content=m[0]["content"] + " Reply in plain words only, no markup.")] + m[1:] for m in msg_lists]
-                with model.disable_adapter():
-                    stage1 = generate(model, tok_base, plain, a, suppress=new_ids)
+                plain = [[dict(m[0], content=m[0]["content"] + " Reply with the spoken words only, one to three short sentences as in casual conversation. No stage directions, no asterisks, no descriptions of actions or tone.")] + m[1:] for m in msg_lists]
+                if a.text_model:
+                    if text_model is None:
+                        text_tok = AutoTokenizer.from_pretrained(a.text_model); text_model = AutoModelForCausalLM.from_pretrained(a.text_model, dtype=dtype).to(a.device).eval()
+                    stage1 = generate(text_model, text_tok, plain, a)
+                else:
+                    with model.disable_adapter():
+                        stage1 = generate(model, tok_base, plain, a, suppress=new_ids)
                 fixed = [token_re(tokens).sub("", s).strip() or "mm-hm" for s in stage1]
                 texts = generate(model, tok_ad, msg_lists, a, fixed=fixed, token_ids=new_ids)
             for j, (e, t) in enumerate(zip(turns, texts)):
@@ -253,6 +264,8 @@ def main():
                              "text": t, "tokens": toks, "n_words": len(token_re(tokens).sub("", t).split()),
                              **({"stage1_text": fixed[j]} if mode == "two-stage" else {})})
         name = f"{mode}_sweep_{a.dial_sweep}" if a.dial_sweep else mode
+        if mode == "two-stage" and a.text_model:
+            name += "-" + a.text_model.split("/")[-1].lower().replace("qwen3.5-", "")
         if a.feeling:
             name += "_feeling_" + re.sub(r"[^a-z]+", "_", a.feeling.lower()).strip("_")
         with open(a.out / f"{name}.jsonl", "w") as fh:
