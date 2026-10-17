@@ -9,7 +9,7 @@ of <corpus>/tokens.json. Each new input row and output row is set to the mean of
 plain name's sub-words (input rows scaled to the mean norm of the existing rows), then
   stage 1  --warmup-steps steps with only the new rows trainable (lr --lr-tokens);
   stage 2  LoRA + new rows, one epoch over train.jsonl (or --max-steps), lr --lr / --lr-tokens.
-Loss on the final assistant message only. Conditioning dropout --cond-dropout blanks the dials in
+Loss on the final assistant message only (--behavior-weight w > 1 counts the new-token targets w times in the cross entropy). Conditioning dropout --cond-dropout blanks the dials in
 the system prompt (keeps the sentence before "This person"); examples flagged text_only have every
 <TOKEN> stripped from their assistant messages. Eval loss on --eval-n val examples every
 --eval-every steps. Saves adapter + new rows + tokenizer to <out>/adapter, log.jsonl, run.json.
@@ -104,6 +104,7 @@ def main():
     ap.add_argument("--max-len", type=int, default=1024)
     ap.add_argument("--min-words", type=int, default=0, help="drop turns shorter than this")
     ap.add_argument("--cond-dropout", type=float, default=0.15)
+    ap.add_argument("--behavior-weight", type=float, default=1.0, help="loss weight on the new-token positions (1 = plain cross entropy)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
     ap.add_argument("--no-grad-ckpt", action="store_true")
@@ -149,6 +150,7 @@ def main():
     steps_total = a.max_steps or math.ceil(len(enc) / (a.batch * a.grad_accum))
     opt = torch.optim.AdamW([{"params": lora_p, "lr": a.lr}, {"params": tok_p, "lr": a.lr_tokens}], weight_decay=0.0)
 
+    new_ids_t = torch.tensor(new_ids, device=a.device)
     model.train(); step, micro, run_loss = 0, 0, []
     for p in lora_p:
         p.requires_grad_(False)  # stage 1
@@ -157,7 +159,13 @@ def main():
         if step >= steps_total:
             break
         ids, lab, att = collate(b, tok.pad_token_id, a.device)
-        loss = model(input_ids=ids, attention_mask=att, labels=lab).loss
+        if a.behavior_weight == 1.0:
+            loss = model(input_ids=ids, attention_mask=att, labels=lab).loss
+        else:  # weighted cross entropy, behavior-token targets count --behavior-weight times
+            logits = model(input_ids=ids, attention_mask=att).logits[:, :-1].float(); tgt = lab[:, 1:]
+            ce = torch.nn.functional.cross_entropy(logits.reshape(-1, logits.shape[-1]), tgt.reshape(-1), ignore_index=-100, reduction="none")
+            w = torch.where(torch.isin(tgt.reshape(-1), new_ids_t), a.behavior_weight, 1.0) * (tgt.reshape(-1) != -100)
+            loss = (ce * w).sum() / w.sum().clamp(min=1)
         (loss / a.grad_accum).backward(); run_loss.append(float(loss.detach())); micro += 1
         if micro % a.grad_accum:
             continue
