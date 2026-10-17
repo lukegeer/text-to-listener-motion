@@ -154,6 +154,7 @@ def main():
     ap.add_argument("--turn-gap", type=float, default=2.0, help="a gap over this many seconds ends an own turn")
     ap.add_argument("--event-lead", type=float, default=1.0, help="s before a turn's first word in which an event onset still belongs to the turn")
     ap.add_argument("--history", type=int, default=2, help="earlier runs added before the partner's previous run")
+    ap.add_argument("--no-history-tokens", action="store_true", help="render the speaker's earlier runs in the history as plain text, no behavior tokens")
     ap.add_argument("--val-share", type=float, default=0.1, help="share of train people moved to val")
     ap.add_argument("--text-only-share", type=float, default=0.25, help="share of train examples flagged text_only")
     ap.add_argument("--lat-split", type=float, default=0.3, help="s; latency above this is <LAT_LONG> (0 = corpus median)")
@@ -257,7 +258,7 @@ def main():
             if who == 1:
                 m = {"role": "user", "content": text(hw)}
             else:  # earlier own run, rendered the same way (no latency token)
-                m = {"role": "assistant", "content": render(hw, [x for x in t["all_events"] if hw[0]["start"] - a.event_lead <= x["start"] <= hw[-1]["end"]], None, a.pause_short, a.pause_long)[0]}
+                m = {"role": "assistant", "content": text(hw) if a.no_history_tokens else render(hw, [x for x in t["all_events"] if hw[0]["start"] - a.event_lead <= x["start"] <= hw[-1]["end"]], None, a.pause_short, a.pause_long)[0]}
             if msgs[-1]["role"] == m["role"]:  # two own runs cut by a gap: one message
                 msgs[-1]["content"] = (msgs[-1]["content"] + " " + m["content"]).strip()
             else:

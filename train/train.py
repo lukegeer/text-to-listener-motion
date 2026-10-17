@@ -8,7 +8,7 @@ Qwen3.5 (text part, AutoModelForCausalLM) + LoRA r16 on all linear layers + the 
 of <corpus>/tokens.json. Each new input row and output row is set to the mean of the base rows of its
 plain name's sub-words (input rows scaled to the mean norm of the existing rows), then
   stage 1  --warmup-steps steps with only the new rows trainable (lr --lr-tokens);
-  stage 2  LoRA + new rows, one epoch over train.jsonl (or --max-steps), lr --lr / --lr-tokens.
+  stage 2  LoRA + new rows, --epochs passes over train.jsonl (or --max-steps), lr --lr / --lr-tokens.
 Loss on the final assistant message only (--behavior-weight w > 1 counts the new-token targets w times in the cross entropy). Conditioning dropout --cond-dropout blanks the dials in
 the system prompt (keeps the sentence before "This person"); examples flagged text_only have every
 <TOKEN> stripped from their assistant messages. Eval loss on --eval-n val examples every
@@ -98,7 +98,8 @@ def main():
     ap.add_argument("--lr", type=float, default=2e-4, help="LoRA")
     ap.add_argument("--lr-tokens", type=float, default=1e-3, help="new token rows")
     ap.add_argument("--warmup-steps", type=int, default=200, help="stage 1: new rows only")
-    ap.add_argument("--max-steps", type=int, default=0, help="0 = one epoch")
+    ap.add_argument("--max-steps", type=int, default=0, help="0 = --epochs full passes")
+    ap.add_argument("--epochs", type=int, default=1, help="passes over train.jsonl (reshuffled each pass)")
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--eval-n", type=int, default=500)
     ap.add_argument("--max-len", type=int, default=1024)
@@ -147,7 +148,7 @@ def main():
     enc = [e for e in (encode(tok, x, rng, a.cond_dropout, a.max_len) for x in train) if e]
     say(event="data", train=len(train), train_encoded=len(enc), dropped_too_long=len(train) - len(enc), val_eval=len(val_enc),
         mean_tokens=round(sum(len(x) for x, _ in enc) / len(enc), 1))
-    steps_total = a.max_steps or math.ceil(len(enc) / (a.batch * a.grad_accum))
+    steps_total = a.max_steps or a.epochs * math.ceil(len(enc) / (a.batch * a.grad_accum))
     opt = torch.optim.AdamW([{"params": lora_p, "lr": a.lr}, {"params": tok_p, "lr": a.lr_tokens}], weight_decay=0.0)
 
     new_ids_t = torch.tensor(new_ids, device=a.device)
@@ -155,7 +156,7 @@ def main():
     for p in lora_p:
         p.requires_grad_(False)  # stage 1
     say(event="eval", step=0, eval_loss=round(evaluate(model, tok, val_enc, a.batch, a.device), 4))
-    for b in batches(enc, a.batch):
+    for b in batches([x for ep in range(a.epochs) for x in (enc if ep == 0 else random.Random(a.seed + ep).sample(enc, len(enc)))], a.batch):
         if step >= steps_total:
             break
         ids, lab, att = collate(b, tok.pad_token_id, a.device)
