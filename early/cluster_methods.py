@@ -149,6 +149,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--part", choices=["head", "body"], required=True)
     ap.add_argument("--units-dir", type=Path, default=None)
+    ap.add_argument("--embed", default="units_embed.npy", help="learned description in --units-dir; a units_embed_<tag>.npy suffixes the winner's table with _<tag>")
     ap.add_argument("--windows", type=Path, default=D / "seamless_windows" / "windows.csv")
     ap.add_argument("--features", nargs="+", default=["embed", "features", "concat"], choices=["embed", "features", "concat"])
     ap.add_argument("--methods", nargs="+", default=ALL_METHODS, choices=ALL_METHODS)
@@ -170,7 +171,8 @@ def main():
         (a.out / sub).mkdir(parents=True, exist_ok=True)
 
     rows = list(csv.DictReader(open(a.units_dir / "units.csv")))
-    E = np.load(a.units_dir / "units_embed.npy"); F = np.load(a.units_dir / "units_features.npy")
+    E = np.load(a.units_dir / a.embed); F = np.load(a.units_dir / "units_features.npy")
+    tag = "" if a.embed == "units_embed.npy" else "_" + Path(a.embed).stem.replace("units_embed_", "").replace("units_", "")
     assert len(rows) == len(E) == len(F)
     if a.smoke:
         keep = np.sort(rng.choice(len(rows), min(20000, len(rows)), replace=False))
@@ -261,7 +263,7 @@ def main():
     if not a.no_write_best:
         lab_all = np.zeros(len(rows), int); lab_all[is_tr] = lab_tr; lab_all[~is_tr] = lab_te
         unl_all = np.zeros(len(rows), bool); unl_all[~is_tr] = unl; unl_all[lab_all == -1] = True
-        best_table = a.units_dir / f"units_clusters_{best['method']}_k{best['k'] or best['entries']}.csv"
+        best_table = a.units_dir / f"units_clusters_{best['method']}_k{best['k'] or best['entries']}{tag}.csv"
         with open(best_table, "w", newline="") as fh:
             wr = csv.writer(fh); wr.writerow(["unit", "file_id", "participant", "split", "start_s", "end_s", "cluster", "unlabeled", "majority"])
             for i, r in enumerate(rows):
