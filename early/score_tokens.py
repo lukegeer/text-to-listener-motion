@@ -1,7 +1,8 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["torch>=2.4", "transformers>=5.0", "peft>=0.21", "matplotlib", "numpy"]
+# dependencies = ["torch>=2.4", "transformers==5.20.0", "peft>=0.21", "matplotlib", "numpy"]
 # ///
+# transformers 5.20.1 cannot load the tied-embedding (0.8B) adapters saved by train.py (peft 0.21.2 KeyError on lm_head trainable_tokens_delta), 5.20.0 can
 """Score a trained adapter the way a language model is scored, on behavior tokens only
 (plan 2026-10-16-codebook step 6; works on corpus_v1's 20 tokens and on a codebook corpus alike).
 
