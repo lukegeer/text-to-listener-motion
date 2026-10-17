@@ -92,6 +92,31 @@ def persona(d, cuts):
     return PERSONA_HEAD + " This person " + "; ".join(parts) + "."
 
 
+EMOTIONS = ["angry", "contemptuous", "disgusted", "afraid", "happy", "neutral", "sad", "surprised"]  # emotion_scores channel order (Seamless Interaction README)
+
+
+def load_emotion(mdir, f):
+    """Per-frame valence (n,), arousal (n,), emotion scores (n, 8) of a recording, or None."""
+    ps = [mdir / k / f"{f}.npy" for k in ("emotion_valence", "emotion_arousal", "emotion_scores")]
+    if not all(p.exists() for p in ps):
+        return None
+    v, ar, sc = (np.load(p).astype(np.float32) for p in ps)
+    return v.ravel(), ar.ravel(), sc
+
+
+def emotion_line(emo, s, e, fps=30):
+    """One sentence on the speaker's face-model emotion over the turn (from 1 s before the first word)."""
+    v, ar, sc = emo
+    i, j = max(0, int((s - 1) * fps)), min(len(v), int(e * fps) + 1)
+    if j - i < 5:
+        return ""
+    val, aro = float(np.nanmean(v[i:j])), float(np.nanmean(ar[i:j]))
+    top = EMOTIONS[int(np.bincount(sc[i:j].argmax(1), minlength=8).argmax())]
+    vw = "positive" if val > 0.1 else "negative" if val < -0.1 else "neutral in mood"
+    aw = "worked up" if aro > 0.5 else "calm" if aro < 0.2 else "moderately engaged"
+    return f" Right now they look {top}, {vw} and {aw} (valence {val:+.2f}, arousal {aro:.2f})."
+
+
 def runs_of(own, partner, turn_gap):
     """Runs [(who, [words])] of the merged word stream; own runs also cut at gaps over turn_gap."""
     stream = sorted([(w["start"], w["end"], 0, w) for w in own] + [(w["start"], w["end"], 1, w) for w in partner],
@@ -155,6 +180,7 @@ def main():
     ap.add_argument("--event-lead", type=float, default=1.0, help="s before a turn's first word in which an event onset still belongs to the turn")
     ap.add_argument("--history", type=int, default=2, help="earlier runs added before the partner's previous run")
     ap.add_argument("--no-history-tokens", action="store_true", help="render the speaker's earlier runs in the history as plain text, no behavior tokens")
+    ap.add_argument("--emotion", type=Path, help="corpus v6: seamless_movement dir; adds the speaker's current emotion over the turn (face model valence, arousal, dominant category) to the system prompt when the recording has the files")
     ap.add_argument("--val-share", type=float, default=0.1, help="share of train people moved to val")
     ap.add_argument("--text-only-share", type=float, default=0.25, help="share of train examples flagged text_only")
     ap.add_argument("--lat-split", type=float, default=0.3, help="s; latency above this is <LAT_LONG> (0 = corpus median)")
@@ -219,6 +245,7 @@ def main():
                 ev.append({"start": float(e["start_s"]), "end": float(e["end_s"]), "family": e["family"],
                            "side": e["side"], "size_bin": e["size_bin"], "target": e["target"]})
         feel = [json.loads(l) for l in open(a.feelings / f"{f}.json")] if (a.feelings / f"{f}.json").exists() else []
+        emo_rec = load_emotion(a.emotion, f) if a.emotion else None
         pid = partner_id(f, a.poses)
         has_partner = pid is not None and (a.poses / pid / "transcript.jsonl").exists()
         runs = runs_of(words(pd), words(a.poses / pid) if has_partner else [], a.turn_gap)
@@ -229,7 +256,8 @@ def main():
             if lat is not None:
                 latencies.append(lat)
             s, e = ws[0]["start"], ws[-1]["end"]
-            pending.append({"file_id": f, "participant": participant(f), "has_partner": int(has_partner), "turn": i,
+            emo = emotion_line(emo_rec, s, e) if emo_rec else ""
+            pending.append({"file_id": f, "participant": participant(f), "has_partner": int(has_partner), "turn": i, "emotion": emo,
                             "runs": runs, "all_events": ev, "events": [x for x in ev if s - a.event_lead <= x["start"] <= e],
                             "feeling": "; ".join(x["annotation"] for x in feel if x["start_ts"] < e and x["end_ts"] + 1 > s),
                             "lat": lat, "start_s": round(s, 3), "end_s": round(e, 3)})
@@ -250,7 +278,7 @@ def main():
         assistant = (f"feeling: {t['feeling']}\n" if t["feeling"] else "") + body
         sp = split[t["participant"]]
         text_only = int(sp == "train" and rng.random() < a.text_only_share)
-        msgs = [{"role": "system", "content": persona(dials[t["participant"]], cuts) if t["participant"] in dials else PERSONA_HEAD}]
+        msgs = [{"role": "system", "content": (persona(dials[t["participant"]], cuts) if t["participant"] in dials else PERSONA_HEAD) + t["emotion"]}]
         hist = runs[max(0, i - 1 - a.history):i]  # earlier runs incl. the partner's previous one
         if not hist or hist[-1][0] != 1:
             hist.append((1, []))  # no partner run before this turn: empty user message
@@ -267,12 +295,12 @@ def main():
             msgs.insert(1, {"role": "user", "content": ""})
         msgs.append({"role": "assistant", "content": assistant})
         ex = {"messages": msgs, "file_id": t["file_id"], "participant": t["participant"], "split": sp, "turn": i,
-              "has_partner": t["has_partner"], "has_feeling": int(bool(t["feeling"])), "text_only": text_only,
+              "has_partner": t["has_partner"], "has_feeling": int(bool(t["feeling"])), "has_emotion": int(bool(t["emotion"])), "text_only": text_only,
               "start_s": t["start_s"], "end_s": t["end_s"], "n_words": len(ws), "n_behavior_tokens": n_tok,
               "latency_s": None if t["lat"] is None else round(t["lat"], 3), "families": sorted(fams)}
         files[sp].write(json.dumps(ex) + "\n")
         stats[f"examples_{sp}"] += 1; stats["examples"] += 1
-        stats["with_feeling"] += ex["has_feeling"]; stats["with_partner"] += t["has_partner"]; stats["text_only"] += text_only
+        stats["with_feeling"] += ex["has_feeling"]; stats["with_partner"] += t["has_partner"]; stats["text_only"] += text_only; stats["with_emotion"] += ex["has_emotion"]
         stats["with_latency_token"] += lat_tok is not None; stats["short_turns_under_3_words"] += len(ws) < 3
         for fam in fams:
             fam_counts[fam] += 1
@@ -300,7 +328,7 @@ def main():
            "family_tokens_per_100_words": round(100 * beh / n_words, 3),
            "all_behavior_tokens_per_100_words": round(100 * sum(n_tok_ex) / n_words, 3),
            "pause_tokens_per_100_words": round(100 * (tok_counts["<PAUSE_SHORT>"] + tok_counts["<PAUSE_LONG>"]) / n_words, 3),
-           "share_with_feeling": round(stats["with_feeling"] / n, 4), "examples_with_feeling": stats["with_feeling"],
+           "share_with_feeling": round(stats["with_feeling"] / n, 4), "examples_with_feeling": stats["with_feeling"], "share_with_emotion": round(stats["with_emotion"] / n, 4),
            "share_with_family": {k: round(fam_counts[k] / n, 4) for k in FAMILY},
            "share_with_any_family": round(sum(1 for x in n_tok_ex if x) / n, 4),
            "events_total": stats["events_total"], "events_placed": stats["events_placed"],
