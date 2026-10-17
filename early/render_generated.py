@@ -11,7 +11,7 @@ The model panel builds a timeline from the generated text: --word-s per word, --
 pause, a body token <Cnnn> opens a movement that lasts until its <END_B> (a stack, most recent first) or the end of
 the turn, a head token <Hnnn> the same on the head channel. Each movement is rendered with a real unit of that
 cluster (codebook tables), the same person's when they have one, else anyone's, chosen for the closest duration,
-time-stretched to fit, pelvis-aligned to the person's still frame at the turn start; head units move only the head
+time-stretched to fit but never played faster than real time (the turn stretches instead), pelvis-aligned to the person's still frame at the turn start; head units move only the head
 joints relative to the neck. Between movements the figure holds that still frame. Five-frame blends at joins.
 Writes figures/<id>.mp4 (front view, both panels, captions) and figures/<id>.png (eight frames each) plus
 results.json with the timelines.
@@ -68,7 +68,7 @@ class Clips:
         pool = own if len(own) >= 3 else pool
         if not pool:
             return None, None
-        pool = sorted(pool, key=lambda u: abs((u[3] - u[2]) - dur))[:10]
+        pool = sorted(pool, key=lambda u: abs((u[3] - u[2]) - dur))[:5]
         f, p, s, e = pool[rng.integers(len(pool))]
         J = self.frames(f)[int(round(s * FPS)):int(round(e * FPS))]
         return (J if len(J) >= 2 else None), dict(file_id=f, participant=p, start_s=s, end_s=e, own=(p == participant))
@@ -103,12 +103,18 @@ def timeline(text, tokens, word_s, pause_s):
 
 
 def model_motion(tl, total_s, base, person, body, head, rng):
-    n = int(round(total_s * FPS)); J = np.repeat(base[None], n, 0).copy(); picks = []
+    chosen = []
     for kind, tokn, s, e in tl:
         if kind not in ("body", "head"):
             continue
         clips = body if kind == "body" else head
         clip, info = clips.pick(int(tokn[2:5]), person, e - s, rng)
+        if clip is not None:
+            e = max(e, s + len(clip) / FPS)  # a clip is never played faster than real time
+        chosen.append((kind, tokn, s, e, clip, info))
+    total_s = max([total_s] + [e for _, _, _, e, _, _ in chosen])
+    n = int(round(total_s * FPS)); J = np.repeat(base[None], n, 0).copy(); picks = []
+    for kind, tokn, s, e, clip, info in chosen:
         fs, fe = int(round(s * FPS)), min(n, int(round(e * FPS)))
         if clip is None or fe <= fs:
             picks.append(dict(token=tokn, start_s=s, end_s=e, clip=None)); continue
@@ -124,7 +130,7 @@ def model_motion(tl, total_s, base, person, body, head, rng):
             w = (i + 1) / (k + 1); seg[i] = J[fs + i] * (1 - w) + seg[i] * w; seg[-1 - i] = J[fe - 1 - i] * (1 - w) + seg[-1 - i] * w
         J[fs:fe] = seg
         picks.append(dict(token=tokn, start_s=s, end_s=e, clip=info))
-    return J, picks
+    return J, picks, total_s
 
 
 def caption(tl, t, names):
@@ -160,7 +166,7 @@ def main():
         ws = [w for w in words(a.poses / f) if e["start_s"] - 0.5 <= w["start"] <= e["end_s"] + 0.05]
         base = JR[rs0].copy()
         tl, total = timeline(g["text"], tokens, a.word_s, a.pause_s)
-        JM, picks = model_motion(tl, total, base, person, body, head, rng)
+        JM, picks, total = model_motion(tl, total, base, person, body, head, rng)
         n = max(len(real), len(JM))
         pad = lambda J: np.concatenate([J, np.repeat(J[-1:], n - len(J), 0)]) if len(J) < n else J
         real_p, JM_p = pad(real), pad(JM)
