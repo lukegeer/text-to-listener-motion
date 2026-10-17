@@ -22,7 +22,7 @@ from pathlib import Path
 
 import torch
 
-TOKEN_RE = re.compile(r"<[A-Z_]+> ?")
+TOKEN_RE = re.compile(r"<[A-Z_][A-Z_0-9]*> ?")  # family tokens and codebook entries like <C048>
 PERSONA_SPLIT = " This person "
 
 

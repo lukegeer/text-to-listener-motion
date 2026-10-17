@@ -26,7 +26,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from lib.seamless import D  # noqa: E402
 
-TOKEN_RE = re.compile(r"<[A-Z_]+> ?")
+TOKEN_RE = re.compile(r"<[A-Z_][A-Z_0-9]*> ?")
 HANDS = ("<SELF_CONTACT>", "<ILLUSTRATOR>", "<HANDS_TOGETHER>")
 METRICS = ["self_touch_share", "hand_per_100w", "head_per_100w", "posture_per_100w", "pause_per_100w", "words_per_turn"]
 

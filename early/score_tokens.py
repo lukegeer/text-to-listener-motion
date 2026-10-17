@@ -32,7 +32,7 @@ from lib.seamless import D  # noqa: E402
 from train.train import PERSONA_SPLIT, batches, collate, encode  # noqa: E402
 
 FAMILY = ["<ILLUSTRATOR>", "<SELF_CONTACT>", "<HANDS_TOGETHER>", "<POSTURE>", "<HEAD>"]
-TOKEN_RE = __import__("re").compile(r"<[A-Z_]+>")
+TOKEN_RE = __import__("re").compile(r"<[A-Z_][A-Z_0-9]*>")  # family tokens and codebook entries like <C048>
 
 
 def token_runs(examples):
@@ -119,6 +119,7 @@ def main():
     ap.add_argument("--n-per-person", type=int, default=0, help="0 = every turn")
     ap.add_argument("--choice-set", nargs="+", default=FAMILY, help="tokens of the 'which movement' choice")
     ap.add_argument("--no-persona", action="store_true", help="also score with the dials sentence removed")
+    ap.add_argument("--baselines-only", action="store_true", help="skip the model, recompute the unigram and bigram rows and merge them into an existing results.json under --out")
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--max-len", type=int, default=512)
     ap.add_argument("--seed", type=int, default=0)
@@ -144,6 +145,24 @@ def main():
     train = list(map(json.loads, open(a.corpus / "train.jsonl")))
     unigram, bigram, counts = ngram_tables(train, vocab)
     print(f"{len(test)} {a.split} turns with tokens, {len({e['participant'] for e in test})} people; {len(vocab)} tokens, choice set {choice}", flush=True)
+
+    if a.baselines_only:
+        positions = []
+        for e in test:
+            prev = "<s>"
+            for t in TOKEN_RE.findall(e["messages"][-1]["content"]):
+                if t in vocab:
+                    positions.append((prev, t)); prev = t
+        results = json.load(open(a.out / "results.json"))
+        subset = sorted(vocab)
+        for name, fn in (("unigram", unigram), ("bigram", bigram)):
+            all_t, ch_t = score_ngram(fn, positions, subset, choice)
+            results["methods"][name] = dict(all=all_t.out(), choice=ch_t.out())
+        most = counts.most_common(1)[0][0] if counts else None
+        results.update(n_positions_ngram=len(positions), n_choice_positions=sum(t in choice for _, t in positions), most_common_token=most,
+                       most_common_share_test=round(sum(t == most for _, t in positions) / max(1, len(positions)), 4), baselines_recomputed=True)
+        json.dump(results, open(a.out / "results.json", "w"), indent=1)
+        print(json.dumps({k: results["methods"][k] for k in ("unigram", "bigram")}, indent=1)); return
 
     from transformers import AutoModelForCausalLM, AutoTokenizer
     from peft import PeftModel
