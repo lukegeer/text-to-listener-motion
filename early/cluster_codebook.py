@@ -25,7 +25,13 @@ unlabeled test share. Figures: purity_vs_k, cluster_sizes_k<k-ref>, confusion_wh
 (test units, 20 most frequent categories vs the majority of their cluster). Prototypes
 (the train unit closest to each center) for the whole set at --k-ref in tables/.
 
+--part head / body (two codebook streams) reads seamless_units_head/ or
+seamless_units_body/ instead and skips the per-part set; names still come from every category, so the
+cluster tables show whether the head stream's entries carry head names. Table names keep `whole`
+(all columns of the stream's description).
+
     uv run analyses/cluster_codebook.py --out ../docs/reports/<date>-codebook-preview/
+    uv run analyses/cluster_codebook.py --part head --features units_embed.npy --ks 16 32 64 --k-ref 32 --out ../docs/reports/<date>-codebook-streams/head/
     uv run analyses/cluster_codebook.py --smoke --units-dir <scratch>/units --out <scratch>   # 20,000 units, k 32
 """
 import argparse, collections, csv, json, subprocess, sys, time
@@ -36,10 +42,12 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from lib.seamless import D  # noqa: E402
 
+HEAD_CATS = {"NOD", "HEAD_SHAKE", "HEAD_TILT", "HEAD_TURN", "HEAD_DOWN", "HEAD_UP", "FACE_PARTNER", "HEAD_OTHER"}
 PAIRS = [("NOD", "HEAD_SHAKE"), ("ARMS_CROSSED", "OPEN_PALMS"), ("FACE_TOUCH", "GESTURE_UNSPECIFIED"),
          ("LEAN_FORWARD", "LEAN_BACK"), ("HANDS_CLASPED", "HANDS_RAISE")]
 PARTS = {"head": ("head_",), "hands": ("left_", "right_", "hand_", "tip_", "wrist_"), "torso": ("lean_",)}
 MIX = 0.2  # share of a cluster's anchor votes that makes a category "present" in the pair check
+UNITS_DIR = {"whole": "seamless_units", "head": "seamless_units_head", "body": "seamless_units_body"}
 
 
 def anchor(rows, moments):
@@ -134,16 +142,19 @@ def top3(v):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--units-dir", type=Path, default=D / "seamless_units")
+    ap.add_argument("--part", choices=list(UNITS_DIR), default="whole", help="whole body (default), or the head / body stream's units dir (no per-part set)")
+    ap.add_argument("--units-dir", type=Path, default=None, help="default ~/Documents/research/backbone_data/<seamless_units | seamless_units_head | seamless_units_body>")
     ap.add_argument("--windows", type=Path, default=D / "seamless_windows" / "windows.csv")
     ap.add_argument("--features", default="units_features.npy", help="feature matrix in --units-dir aligned to units.csv; units_embed.npy for the learned description (no per-part set then)")
     ap.add_argument("--ks", type=int, nargs="+", default=[64, 128, 256])
     ap.add_argument("--k-ref", type=int, default=128, help="k for the size, confusion and prototype outputs")
+    ap.add_argument("--name-cats", choices=["all", "head", "body"], default="all", help="categories clusters may be named from and scored against (head = the 8 head labels, body = the other 31)")
     ap.add_argument("--components", type=int, default=30)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--smoke", action="store_true", help="20,000 units, k 32 only")
     a = ap.parse_args()
+    a.units_dir = a.units_dir or D / UNITS_DIR[a.part]
     t0 = time.time()
     for sub in ("figures", "tables"):
         (a.out / sub).mkdir(parents=True, exist_ok=True)
@@ -151,7 +162,7 @@ def main():
 
     rows = list(csv.DictReader(open(a.units_dir / "units.csv")))
     X = np.load(a.units_dir / a.features)
-    learned = a.features != "units_features.npy"
+    learned = a.features != "units_features.npy" or a.part != "whole"  # no per-part column split for a learned description or a single stream
     names = [f"e{i}" for i in range(X.shape[1])] if learned else json.loads((a.units_dir / "units_feature_names.json").read_text())
     assert len(rows) == len(X) and X.shape[1] == len(names), (len(rows), X.shape, len(names))
     if a.smoke:
@@ -161,6 +172,11 @@ def main():
     moments = [{"file_id": r["file_id"], "split": r["split"], "s": float(r["annot_start_s"]), "e": float(r["annot_end_s"]),
                 "cats": {c for c in r["categories"].split("|") if c}}
                for r in csv.DictReader(open(a.windows)) if r["kind"] == "annotated"]
+    if a.name_cats != "all":
+        keep_cats = HEAD_CATS if a.name_cats == "head" else None
+        for m in moments:
+            m["cats"] = (m["cats"] & HEAD_CATS) if keep_cats else (m["cats"] - HEAD_CATS)
+        moments = [m for m in moments if m["cats"]]
     cats, m_units, m_overlap = anchor(rows, moments)
     is_tr = np.array([r["split"] == "train" for r in rows])
     cats_tr, cats_te = [c for c, t in zip(cats, is_tr) if t], [c for c, t in zip(cats, is_tr) if not t]
@@ -175,7 +191,7 @@ def main():
     part_cols = {} if learned else {p: [i for i, n in enumerate(names) if n.startswith(pre)] for p, pre in PARTS.items()}
     assert learned or sorted(sum(part_cols.values(), [])) == list(range(len(names))), "every column belongs to exactly one part"
 
-    res = {"units": len(rows), "units_train": int(is_tr.sum()), "units_test": int((~is_tr).sum()),
+    res = {"part": a.part, "name_cats": a.name_cats, "units": len(rows), "units_train": int(is_tr.sum()), "units_test": int((~is_tr).sum()),
            "anchored_units_train": sum(bool(c) for c in cats_tr), "anchored_units_test": sum(bool(c) for c in cats_te),
            "moments": len(moments), "moments_train": sum(m["split"] == "train" for m in moments),
            "features": len(names), "part_columns": {p: len(c) for p, c in part_cols.items()}, "components": a.components,
@@ -312,7 +328,7 @@ def main():
     res["seconds"] = round(time.time() - t0, 1)
     (a.out / "results.json").write_text(json.dumps(res, indent=1))
     git = lambda *x: subprocess.run(["git", *x], capture_output=True, text=True).stdout.strip()
-    (a.out / "run.json").write_text(json.dumps({"argv": sys.argv, "commit": git("rev-parse", "HEAD"), "repo_commit": None,
+    (a.out / "run.json").write_text(json.dumps({"argv": sys.argv, "commit": git("rev-parse", "HEAD"), "repo_commit": None, "part": a.part, "features": a.features,
                                                  "units_dir": str(a.units_dir), "windows": str(a.windows), "ks": a.ks, "k_ref": a.k_ref,
                                                  "components": a.components, "seed": a.seed, "seconds": res["seconds"]}, indent=1))
     print(json.dumps({k: v for k, v in res.items() if k != "sets"}, indent=1))

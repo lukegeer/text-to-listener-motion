@@ -148,7 +148,7 @@ def main():
     ap.add_argument("--dials", type=Path, default=Path(__file__).resolve().parents[2] / "docs/reports/2026-10-13-dials/tables/dials_per_participant.csv")
     ap.add_argument("--windows", type=Path, default=D / "seamless_windows" / "windows.csv")
     ap.add_argument("--corpus-dir", type=Path, default=D / "corpus_v1")
-    ap.add_argument("--codebook", type=Path, help="corpus v2: a units_clusters_*.csv from cluster_codebook.py; its units replace the family events, one token <Cnnn> per cluster (named by the cluster's majority human label), units flagged unlabeled are skipped, no side, size or target tokens")
+    ap.add_argument("--codebook", type=Path, nargs="+", help="corpus v2: a units_clusters_*.csv from cluster_codebook.py; its units replace the family events, one token <Cnnn> per cluster (named by the cluster's majority human label), units flagged unlabeled are skipped, no side, size or target tokens. Two tables (corpus v3) are two streams, the first gets <Cnnn> tokens, the second <Hnnn>")
     ap.add_argument("--pause-short", type=float, default=0.25, help="s; gap >= this is <PAUSE_SHORT>")
     ap.add_argument("--pause-long", type=float, default=0.6, help="s; gap > this is <PAUSE_LONG>")
     ap.add_argument("--turn-gap", type=float, default=2.0, help="a gap over this many seconds ends an own turn")
@@ -165,15 +165,18 @@ def main():
     if a.codebook:
         global FAMILY, HAND, TOKENS
         names = {}
-        for r in csv.DictReader(open(a.codebook)):
-            if r["unlabeled"] == "1":
-                continue
-            c = int(r["cluster"]); names.setdefault(c, r["majority"])
-            codebook[r["file_id"]].append({"start": float(r["start_s"]), "end": float(r["end_s"]), "family": f"C{c:03d}", "side": "", "size_bin": "", "target": ""})
-        FAMILY = {f"C{c:03d}": f"<C{c:03d}>" for c in sorted(names)}
+        for table, pre in zip(a.codebook, "CH"):
+            for r in csv.DictReader(open(table)):
+                if r["unlabeled"] == "1":
+                    continue
+                c = f"{pre}{int(r['cluster']):03d}"; names.setdefault(c, r["majority"])
+                codebook[r["file_id"]].append({"start": float(r["start_s"]), "end": float(r["end_s"]), "family": c, "side": "", "size_bin": "", "target": ""})
+        for f in codebook:
+            codebook[f].sort(key=lambda e: e["start"])
+        FAMILY = {c: f"<{c}>" for c in sorted(names)}
         HAND = ()
         TOKENS = {k: v for k, v in TOKENS.items() if k.startswith(("<LAT_", "<PAUSE_"))}
-        TOKENS.update({f"<C{c:03d}>": (names[c].lower().replace("_", " ") + f" movement {c}") if names[c] else f"movement {c}" for c in sorted(names)})
+        TOKENS.update({f"<{c}>": (names[c].lower().replace("_", " ") + f" movement {c}") if names[c] else f"movement {c}" for c in sorted(names)})
         TOKENS["<END_B>"] = "movement ends"
     t0 = time.time()
     for sub in ("figures", "tables"):

@@ -22,6 +22,14 @@ in the embedding, against the same scorer on the 94 hand-built features (units_f
 the best epoch's encoder is kept. Writes <units-dir>/units_embed.npy (n, 64) float32 aligned to
 units.csv, encoder.pt, log.jsonl and results.json under --out.
 
+--part head (two codebook streams): --prep writes head-relative frames only, per
+frame the head rotation vs the shoulder frame (pitch, yaw, roll, radians, lib.seamless.head_pose)
+plus nose, both ears and neck expressed in the shoulder frame (relative to the shoulder midpoint,
+divided by the shoulder width), 15 numbers; the kNN anchors are restricted to the head categories
+(HEAD_CATS). --part body: the whole-body frames with the head joints (15, 22, 23, 24, 55 to 59)
+zeroed, neck 12 kept; anchors restricted to every other category. Units come from and the embedding
+goes to seamless_units_head/ or seamless_units_body/. The encoder's input width follows the data.
+
     uv run analyses/train_unit_encoder.py --prep --out <dir>                 # Mac, ~2 min
     uv run analyses/train_unit_encoder.py --train --out ~/backbone/runs/codebook/enc   # GPU machine
     uv run analyses/train_unit_encoder.py --prep --train --smoke --out <scratch>   # 2,000 units, 2 epochs
@@ -32,15 +40,28 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from lib.seamless import D, FPS  # noqa: E402
+from lib.seamless import D, FPS, head_pose  # noqa: E402
 
 SHOULDER = (16, 17)
 PELVIS = 0
+HEAD_JOINTS = [15, 22, 23, 24, 55, 56, 57, 58, 59]  # head, jaw, eyes, nose, eyes, ears (neck 12 stays)
+HEAD_POINTS = [55, 58, 59, 12]  # nose, right ear, left ear, neck
+HEAD_CATS = {"NOD", "HEAD_SHAKE", "HEAD_TILT", "HEAD_TURN", "HEAD_DOWN", "HEAD_UP", "FACE_PARTNER", "HEAD_OTHER"}
+UNITS_DIR = {"whole": "seamless_units", "head": "seamless_units_head", "body": "seamless_units_body"}
+
+
+def head_input(J, sw):
+    """(n, 15) per-frame head description: pitch, yaw, roll (radians) vs the shoulders, then nose, ears and neck
+    in the shoulder frame, relative to the shoulder midpoint, in shoulder widths."""
+    eul, Rs, mid = head_pose(J)
+    p = np.einsum("nji,npj->npi", Rs, J[:, HEAD_POINTS] - mid[:, None]) / sw  # Rs^T (p - mid)
+    return np.concatenate([eul, p.reshape(len(J), -1)], 1)
 
 
 def prep(a, rows):
     from cluster_codebook import anchor
-    frames = np.zeros((len(rows), a.frames, 210), dtype=np.float16)
+    width = 15 if a.part == "head" else 210
+    frames = np.zeros((len(rows), a.frames, width), dtype=np.float16)
     by_file = collections.defaultdict(list)
     for i, r in enumerate(rows):
         by_file[r["file_id"]].append(i)
@@ -51,9 +72,15 @@ def prep(a, rows):
         for i in idx:
             s, e = int(round(float(rows[i]["start_s"]) * FPS)), int(round(float(rows[i]["end_s"]) * FPS))
             u = J[s:max(e, s + 2)]
-            u = (u - u[:, [PELVIS]]) / sw
+            if a.part == "head":
+                u = head_input(u, sw)
+            else:
+                u = (u - u[:, [PELVIS]]) / sw
+                if a.part == "body":
+                    u[:, HEAD_JOINTS] = 0.0
+                u = u.reshape(len(u), -1)
             src = np.linspace(0, 1, len(u))
-            res = np.stack([np.interp(t, src, u[:, j, c]) for j in range(70) for c in range(3)], axis=1)  # (frames, 210)
+            res = np.stack([np.interp(t, src, u[:, c]) for c in range(width)], axis=1)  # (frames, width)
             frames[i] = np.nan_to_num(res).astype(np.float16)
         if n % 200 == 0:
             print(f"prep {n}/{len(by_file)} recordings", flush=True)
@@ -140,7 +167,7 @@ def train(a, frames, cats, is_tr, X94):
         return -((logp * pos).sum(1)[has] / pos.sum(1)[has]).mean() if has.any() else z.sum() * 0
 
     base94 = knn_match(X94[anch_tr], [cats[i] for i in anch_tr], X94[anch_te], [cats[i] for i in anch_te])
-    print(f"{n} units, {len(anch_tr)} anchored train, {len(anch_te)} anchored test, {len(cat_list)} categories; knn match on 94 features {base94:.3f}", flush=True)
+    print(f"{n} units, {len(anch_tr)} anchored train, {len(anch_te)} anchored test, {len(cat_list)} categories; knn match on {X94.shape[1]} features {base94:.3f}", flush=True)
     best, best_state, step = -1.0, None, 0
     t0 = time.time()
     for ep in range(a.epochs):
@@ -176,19 +203,20 @@ def train(a, frames, cats, is_tr, X94):
     plt.style.use(Path(__file__).resolve().parents[1] / "lib" / "style.mplstyle")
     cs = [c for c, (nt, _) in sorted(pc_e.items(), key=lambda kv: -kv[1][0]) if nt >= 20]
     fig, ax = plt.subplots(figsize=(7, 3)); x = np.arange(len(cs))
-    ax.bar(x - 0.2, [pc_f[c][1] for c in cs], 0.4, label="94 hand-built features"); ax.bar(x + 0.2, [pc_e[c][1] for c in cs], 0.4, label="learned description")
+    ax.bar(x - 0.2, [pc_f[c][1] for c in cs], 0.4, label=f"{X94.shape[1]} hand-built features"); ax.bar(x + 0.2, [pc_e[c][1] for c in cs], 0.4, label="learned description")
     ax.set_xticks(x, [f"{c.lower().replace('_', ' ')}\n{pc_e[c][0]}" for c in cs], rotation=90, fontsize=6); ax.set_ylabel("share of held-out units with the\ncategory among the top 3 neighbor votes"); ax.legend(frameon=False)
     (a.out / "figures").mkdir(exist_ok=True)
     for ext in ("png", "pdf"):
         fig.savefig(a.out / "figures" / f"per_category.{ext}", bbox_inches="tight")
-    return dict(units=n, anchored_train=len(anch_tr), anchored_test=len(anch_te), categories=len(cat_list), knn_match_94_features=round(base94, 4),
+    return dict(units=n, anchored_train=len(anch_tr), anchored_test=len(anch_te), categories=len(cat_list), hand_features=int(X94.shape[1]), knn_match_94_features=round(base94, 4),
                 knn_match_embed_best=round(best, 4), best_epoch=best_ep, epochs=a.epochs, steps=step, seconds=round(time.time() - t0, 1),
                 params=sum(p.numel() for p in model.parameters()))
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--units-dir", type=Path, default=D / "seamless_units")
+    ap.add_argument("--part", choices=list(UNITS_DIR), default="whole", help="whole body (default), head-relative input and head anchors, or body with the head joints zeroed")
+    ap.add_argument("--units-dir", type=Path, default=None, help="default ~/Documents/research/backbone_data/<seamless_units | seamless_units_head | seamless_units_body>")
     ap.add_argument("--joints", type=Path, default=D / "seamless_joints")
     ap.add_argument("--windows", type=Path, default=D / "seamless_windows" / "windows.csv")
     ap.add_argument("--prep", action="store_true"); ap.add_argument("--train", action="store_true")
@@ -205,18 +233,19 @@ def main():
     a = ap.parse_args()
     import torch
     a.device = a.device or ("cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
+    a.units_dir = a.units_dir or D / UNITS_DIR[a.part]
     a.out.mkdir(parents=True, exist_ok=True); t0 = time.time()
     rows = list(csv.DictReader(open(a.units_dir / "units.csv")))
     if a.smoke:
         a.epochs, a.batch, a.batch_anchored = 2, 64, 32
-        a.units_dir = a.out / "units"; a.units_dir.mkdir(exist_ok=True)
         keep = sorted(random.Random(0).sample(range(len(rows)), 2000))
-        X94 = np.load(D / "seamless_units" / "units_features.npy")[keep]
+        X94 = np.load(a.units_dir / "units_features.npy")[keep]
+        a.units_dir = a.out / "units"; a.units_dir.mkdir(exist_ok=True)
         rows = [rows[i] for i in keep]
         with open(a.units_dir / "units.csv", "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=rows[0].keys()); w.writeheader(); w.writerows(rows)
         np.save(a.units_dir / "units_features.npy", X94)
-    res = dict(argv=sys.argv)
+    res = dict(argv=sys.argv, part=a.part)
     if a.prep:
         frames, cats = prep(a, rows)
         res["prep"] = dict(units=len(rows), frames=a.frames, anchored=sum(bool(c) for c in cats), seconds=round(time.time() - t0, 1))
@@ -224,6 +253,8 @@ def main():
         frames = np.load(a.units_dir / "units_frames.npy")
         anchors = json.load(open(a.units_dir / "units_anchors.json"))
         cats = [set(anchors.get(str(i), [])) for i in range(len(rows))]
+        if a.part != "whole":  # head stream: head categories only; body stream: everything else
+            cats = [c & HEAD_CATS if a.part == "head" else c - HEAD_CATS for c in cats]
         is_tr = np.array([r["split"] == "train" for r in rows])
         X94 = np.nan_to_num(np.load(a.units_dir / "units_features.npy").astype(np.float32))
         X94 = (X94 - np.median(X94[is_tr], 0)) / (np.percentile(X94[is_tr], 75, 0) - np.percentile(X94[is_tr], 25, 0) + 1e-6)
