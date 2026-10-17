@@ -154,15 +154,21 @@ def main():
     model = PeftModel.from_pretrained(model, a.adapter).eval()
     ids_all = tok.convert_tokens_to_ids(list(vocab)); ids_choice = tok.convert_tokens_to_ids(choice)
 
+    kept = set()  # turns whose full prompt fits --max-len; the no-persona pass scores exactly these
+
     def encoded(strip_persona):
         out, positions = [], []
-        for e in test:
+        for n, e in enumerate(test):
+            if strip_persona and n not in kept:
+                continue
             ex = e
             if strip_persona:
                 ex = dict(e, messages=[dict(e["messages"][0], content=e["messages"][0]["content"].split(PERSONA_SPLIT)[0])] + e["messages"][1:])
             r = encode(tok, ex, random.Random(0), 0.0, a.max_len)
             if r is None:
                 continue
+            if not strip_persona:
+                kept.add(n)
             out.append((r[0], r[1], None))
             if not strip_persona:
                 prev = "<s>"
