@@ -1,8 +1,7 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["torch>=2.4", "transformers==5.20.0", "peft>=0.21", "matplotlib", "numpy"]
+# dependencies = ["torch>=2.4", "transformers>=5.0", "peft>=0.21", "matplotlib", "numpy"]
 # ///
-# transformers 5.20.1 cannot load the tied-embedding (0.8B) adapters saved by train.py (peft 0.21.2 KeyError on lm_head trainable_tokens_delta), 5.20.0 can
 """Score a trained adapter the way a language model is scored, on behavior tokens only
 (plan 2026-10-16-codebook step 6; works on corpus_v1's 20 tokens and on a codebook corpus alike).
 
@@ -112,7 +111,7 @@ def score_ngram(fn, positions, subset, choice):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--model", default="Qwen/Qwen3.5-9B")
+    ap.add_argument("--model", default=None, help="base model; default the adapter's base_model_name_or_path (loading a 0.8B adapter onto the 9B fails with a KeyError on lm_head)")
     ap.add_argument("--adapter", type=Path, required=True)
     ap.add_argument("--corpus", type=Path, default=D / "corpus_v1")
     ap.add_argument("--split", default="test", choices=["test", "val"])
@@ -128,6 +127,8 @@ def main():
     ap.add_argument("--smoke", action="store_true", help="Qwen3.5-0.8B, 40 turns")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
     a = ap.parse_args()
+    if a.model is None and a.adapter is not None:
+        a.model = json.load(open(Path(a.adapter) / "adapter_config.json")).get("base_model_name_or_path", "Qwen/Qwen3.5-9B")
     if a.smoke and a.model == "Qwen/Qwen3.5-9B":
         a.model = "Qwen/Qwen3.5-0.8B"
     (a.out / "tables").mkdir(parents=True, exist_ok=True); (a.out / "figures").mkdir(exist_ok=True)
