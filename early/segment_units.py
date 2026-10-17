@@ -27,9 +27,14 @@ second, the three angles are the "parts"), thresholds the --hi-pct / --lo-pct pe
 columns of train_labeler.features plus head_rhythm plus mean and range of pitch, yaw and roll
 (degrees), no share columns, written to seamless_units_head/. --part body: the whole-body energy
 without the head term (hands and torso), features without the head_* columns, seamless_units_body/.
+--head-signal tracker (head stream only, 2026-10-18 head-signal report): the three head angles come from
+the face tracker's alignment_head_rotation under --movement (fetch_movement.py, V00 recordings only)
+instead of lib.seamless.head_pose; frames the tracker marks invalid count as untracked; recordings
+without the file are skipped; written to seamless_units_head_trk/ by default.
 
     uv run analyses/segment_units.py --out ../docs/reports/<date>-codebook-preview/segment/
     uv run analyses/segment_units.py --part head --out ../docs/reports/<date>-codebook-streams/head/segment/
+    uv run analyses/segment_units.py --part head --head-signal tracker --out ../docs/reports/<date>-head-tracker/segment/
     uv run analyses/segment_units.py --smoke --out <scratch> --units-dir <scratch>/units   # 5 recordings
 """
 import argparse, csv, json, subprocess, sys, time
@@ -123,6 +128,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--joints", type=Path, default=D / "seamless_joints")
     ap.add_argument("--poses", type=Path, default=D / "seamless_pose")
+    ap.add_argument("--movement", type=Path, default=D / "seamless_movement", help="fetch_movement.py output, for --head-signal tracker")
+    ap.add_argument("--head-signal", choices=["skeleton", "tracker"], default="skeleton", help="head stream: head angles from the skeleton (lib.seamless.head_pose) or the face tracker's alignment_head_rotation")
     ap.add_argument("--windows", type=Path, default=D / "seamless_windows" / "windows.csv")
     ap.add_argument("--part", choices=list(PARTS_OF), default="whole", help="whole body (default), head only (rotation vs shoulders) or body with the head term dropped")
     ap.add_argument("--units-dir", type=Path, default=None, help="default ~/Documents/research/backbone_data/<seamless_units | seamless_units_head | seamless_units_body>")
@@ -140,7 +147,8 @@ def main():
     for k, v in DEFAULTS[a.part].items():
         if getattr(a, k) is None:
             setattr(a, k, v)
-    a.units_dir = a.units_dir or D / UNITS_DIR[a.part]
+    tracker = a.part == "head" and a.head_signal == "tracker"
+    a.units_dir = a.units_dir or D / (UNITS_DIR[a.part] + ("_trk" if tracker else ""))
     parts = list(PARTS_OF[a.part])
     t0 = time.time()
     (a.out / "figures").mkdir(parents=True, exist_ok=True)
@@ -150,12 +158,19 @@ def main():
 
     test_people = {r["participant"] for r in csv.DictReader(open(a.windows)) if r["split"] == "test"}
     recs = sorted(f.stem for f in a.joints.glob("*.npy"))
+    if tracker:
+        recs = [f for f in recs if (a.movement / "alignment_head_rotation" / f"{f}.npy").exists()]
     if a.smoke:
         recs = recs[:5]
 
     def load(f):
         J = np.load(a.joints / f"{f}.npy").astype(np.float32)
         valid = np.load(a.poses / f / "is_valid.npy").astype(bool)
+        if tracker:
+            eul = np.nan_to_num(np.load(a.movement / "alignment_head_rotation" / f"{f}.npy").astype(np.float32))
+            tv = np.load(a.movement / "is_valid" / f"{f}.npy").astype(bool).ravel()
+            n = min(len(J), len(eul), len(tv))
+            return J[:n], valid[:n] & tv[:n], eul[:n]
         return J, valid, head_pose(J)[0] if a.part == "head" else None
 
     rng = np.random.default_rng(a.seed)
@@ -220,7 +235,7 @@ def main():
     cov = dict(sorted(cov.items(), key=lambda kv: -kv[1]["moments"]))
 
     dur = np.array([r["duration_s"] for r in rows])
-    res = {"part": a.part, "recordings": len(recs), "participants": len({r["participant"] for r in rows}), "minutes": round(minutes, 1),
+    res = {"part": a.part, "head_signal": a.head_signal if a.part == "head" else None, "recordings": len(recs), "participants": len({r["participant"] for r in rows}), "minutes": round(minutes, 1),
            "units": len(rows), "units_train": sum(r["split"] == "train" for r in rows), "units_test": sum(r["split"] == "test" for r in rows),
            "units_per_minute": round(len(rows) / minutes, 2),
            "units_per_minute_per_recording": {k: round(float(np.percentile(per_rec, q)), 2) for k, q in (("p10", 10), ("median", 50), ("p90", 90))},
@@ -251,7 +266,7 @@ def main():
             fig.savefig(a.out / "figures" / f"{name}.{ext}")
 
     git = lambda *x: subprocess.run(["git", *x], capture_output=True, text=True).stdout.strip()
-    (a.out / "run.json").write_text(json.dumps({"argv": sys.argv, "commit": git("rev-parse", "HEAD"), "repo_commit": None, "part": a.part,
+    (a.out / "run.json").write_text(json.dumps({"argv": sys.argv, "commit": git("rev-parse", "HEAD"), "repo_commit": None, "part": a.part, "head_signal": res["head_signal"],
                                                  "joints": str(a.joints), "poses": str(a.poses), "windows": str(a.windows), "units_dir": str(a.units_dir),
                                                  "thresholds": res["thresholds"], "seed": a.seed, "seconds": res["seconds"]}, indent=1))
     print(json.dumps(res, indent=1))
