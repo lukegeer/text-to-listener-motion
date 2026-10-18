@@ -146,6 +146,7 @@ def main():
     ap.add_argument("--body", type=Path, default=D / "seamless_units_body" / "units_clusters_v6.csv")
     ap.add_argument("--head", type=Path, default=D / "seamless_units_head_trk1s" / "units_clusters_clf_knn_k32_features.csv")
     ap.add_argument("--joints", type=Path, default=D / "seamless_joints"); ap.add_argument("--poses", type=Path, default=D / "seamless_pose")
+    ap.add_argument("--mode", default="v0", help="which generate.py file under --gen to play (v0 joint, two-stage-9b separated)")
     ap.add_argument("--ids", nargs="+", required=True); ap.add_argument("--word-s", type=float, default=0.3); ap.add_argument("--pause-s", type=float, default=0.4)
     ap.add_argument("--fps", type=int, default=15); ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path, required=True)
@@ -153,7 +154,7 @@ def main():
     (a.out / "figures").mkdir(parents=True, exist_ok=True)
     tokens = json.load(open(a.gen / "tokens.json"))
     names = {k: re.sub(r" movement [CH]\d+", "", v) for k, v in tokens.items()}
-    gen = {r["id"]: r for r in map(json.loads, open(a.gen / "v0.jsonl"))}
+    gen = {r["id"]: r for r in map(json.loads, open(a.gen / f"{a.mode}.jsonl"))}
     test = {f"{e['file_id']}:{e['turn']}": e for e in map(json.loads, open(a.corpus / "test.jsonl"))}
     body = Clips(a.body, a.body.parent / "units.csv", a.joints); head = Clips(a.head, None, a.joints)
     tokrx = re.compile("|".join(re.escape(t) for t in tokens))
@@ -182,14 +183,15 @@ def main():
 
         def frame(fi):
             t = fi / FPS
-            for ax, J, title in ((axes[0], real_p, "what they really did"), (axes[1], JM_p, "the model's turn, played from real clips")):
+            for ax, J, title in ((axes[0], real_p, "what they really did"), (axes[1], JM_p, ("the joint model's turn" if a.mode == "v0" else "9B words + separate motion model") + ", played from real clips")):
                 ax.cla(); draw(ax, J[min(fi, len(J) - 1)], "front"); ax.set_xlim(xl); ax.set_ylim(yl); ax.set_title(title, fontsize=9)
             said_r = " ".join(w["word"] for w in ws if w["start"] - (e["start_s"] - 0.5) <= t)
             cap[0].set_text(said_r[-160:]); said_m, now = caption(tl, t, names); cap[1].set_text(said_m[-160:]); now_txt[1].set_text(now)
             axes[0].text(0.02, 0.02, f"{t:.1f} s", transform=axes[0].transAxes, fontsize=7)
         step = max(1, FPS // a.fps)
         w = FFMpegWriter(fps=a.fps, codec="libx264", extra_args=["-pix_fmt", "yuv420p"])
-        with w.saving(fig, a.out / "figures" / f"{tid.replace(':', '_')}.mp4", dpi=100):
+        stem = tid.replace(":", "_") + ("" if a.mode == "v0" else f"_{a.mode}")
+        with w.saving(fig, a.out / "figures" / f"{stem}.mp4", dpi=100):
             for fi in range(0, n, step):
                 frame(fi); w.grab_frame()
         plt.close(fig)
@@ -199,12 +201,12 @@ def main():
             for k, fi in enumerate(np.linspace(0, len(J) - 1, 8).astype(int)):
                 draw(ax2[row, k], J[fi], "front"); ax2[row, k].set_xlim(xl); ax2[row, k].set_ylim(yl); ax2[row, k].set_title(f"{lab} {fi / FPS:.1f} s", fontsize=8)
         fig.suptitle(f"{tid}  |  {emo}\nreal: {tokrx.sub(lambda m: '[' + names[m.group()] + ']', e['messages'][-1]['content'])[:150]}\nmodel: {tokrx.sub(lambda m: '[' + names[m.group()] + ']', g['text'])[:150]}", fontsize=8)
-        fig.tight_layout(); fig.savefig(a.out / "figures" / f"{tid.replace(':', '_')}.png", dpi=80); plt.close(fig)
+        fig.tight_layout(); fig.savefig(a.out / "figures" / f"{stem}.png", dpi=80); plt.close(fig)
         res[tid] = dict(real_s=round(len(real) / FPS, 2), model_s=round(total, 2), real_text=e["messages"][-1]["content"], model_text=g["text"], emotion=emo, picks=picks,
                         own_clips=sum(1 for p in picks if p["clip"] and p["clip"]["own"]), clips=sum(1 for p in picks if p["clip"]))
         print(tid, f"real {len(real) / FPS:.1f} s, model {total:.1f} s, clips {res[tid]['clips']} ({res[tid]['own_clips']} own) ({time.time() - t0:.0f} s)", flush=True)
-    json.dump(res, open(a.out / "results.json", "w"), indent=1)
-    json.dump(dict(argv=sys.argv, commit=subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip(), start=t0, end=time.time()), open(a.out / "run.json", "w"), indent=1)
+    json.dump(res, open(a.out / ("results.json" if a.mode == "v0" else f"results_{a.mode}.json"), "w"), indent=1)
+    json.dump(dict(argv=sys.argv, commit=subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip(), start=t0, end=time.time()), open(a.out / ("run.json" if a.mode == "v0" else f"run_{a.mode}.json"), "w"), indent=1)
 
 
 if __name__ == "__main__":
