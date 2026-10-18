@@ -170,6 +170,7 @@ def main():
     ap.add_argument("--n-per-person", type=int, default=60)
     ap.add_argument("--split", default="test", choices=["test", "val"], help="which corpus people to generate")
     ap.add_argument("--token-bias", type=float, default=0.0, help="logit bias on the five family tokens in the v0 and no-persona modes")
+    ap.add_argument("--bias-prefixes", default="", help="comma-separated token prefixes the bias applies to on codebook corpora, e.g. '<C,<H' for body and head only; default every behavior token but latency")
     ap.add_argument("--feeling", help="force the assistant turn to start with 'feeling: The participant was <this>' in the v0 and no-persona modes (the emotion test); 'none' is the unforced control under the same file naming")
     ap.add_argument("--text-model", help="two-stage: a separate base model writes the words (stage 1) instead of the adapter's base with the adapter off; its output file is two-stage-<short name>.jsonl")
     ap.add_argument("--text-style", default="plain", choices=["plain", "casual"], help="two-stage stage 1 prompt: plain (spoken words, one to three short sentences) or casual (transcript-like, fillers, fragments, short turns allowed), round 3 of the 2026-10-19 loop")
@@ -211,7 +212,9 @@ def main():
     model = PeftModel.from_pretrained(model, a.adapter).eval()
     new_ids = tok_ad.convert_tokens_to_ids(list(tokens))
     fam = [t for t in FAMILY if t in tok_ad.get_vocab()]
-    bias = ((tok_ad.convert_tokens_to_ids(fam) if fam else [i for i in new_ids if not tok_ad.convert_ids_to_tokens(i).startswith("<LAT_")]), a.token_bias) if a.token_bias else None  # codebook corpora: every behavior token but latency
+    pref = tuple(x for x in a.bias_prefixes.split(",") if x)
+    bias_ids = tok_ad.convert_tokens_to_ids(fam) if fam else [i for i in new_ids if (tok_ad.convert_ids_to_tokens(i).startswith(pref) if pref else not tok_ad.convert_ids_to_tokens(i).startswith("<LAT_"))]
+    bias = (bias_ids, a.token_bias) if a.token_bias else None  # codebook corpora: every behavior token but latency, or only the --bias-prefixes kinds
     prefill = "" if not a.feeling else "" if a.feeling == "none" else f"feeling: The participant was {a.feeling}\n"
     timings["load_s"] = round(time.time() - t0, 1)
 
