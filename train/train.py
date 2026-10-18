@@ -117,6 +117,7 @@ def main():
     ap.add_argument("--cond-dropout", type=float, default=0.15)
     ap.add_argument("--behavior-weight", type=float, default=1.0, help="loss weight on the new-token positions (1 = plain cross entropy)")
     ap.add_argument("--insert-only", action="store_true", help="the separate motion model: at every assistant position the choice is only between the given next word piece and the behavior tokens, so the words are never learned, only where the tokens go")
+    ap.add_argument("--insert-mix", type=float, default=0.0, help="with --insert-only: add this weight times the plain cross entropy over all assistant positions, so the inserter also learns the words (round 2 of the 2026-10-19 loop)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
     ap.add_argument("--no-grad-ckpt", action="store_true")
@@ -181,6 +182,8 @@ def main():
             lt = logits.gather(-1, t[..., None])[..., 0]; lc = logits.gather(-1, comp[..., None])[..., 0]
             denom = torch.logsumexp(torch.cat([logits[..., new_ids_t], lc[..., None]], -1), -1)
             loss = ((denom - lt) * valid).sum() / valid.sum().clamp(min=1)
+            if a.insert_mix > 0:
+                loss = loss + a.insert_mix * torch.nn.functional.cross_entropy(logits.reshape(-1, logits.shape[-1]), tgt.reshape(-1), ignore_index=-100)
         elif a.behavior_weight == 1.0:
             loss = model(input_ids=ids, attention_mask=att, labels=lab).loss
         else:  # weighted cross entropy, behavior-token targets count --behavior-weight times

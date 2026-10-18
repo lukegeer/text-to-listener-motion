@@ -24,7 +24,8 @@ For every test participant (41), --n-per-person turns sampled with seed 0 (turns
 dials at their median, system prompt from build_corpus.persona (calibration, plan §5.2).
 --token-bias <float> adds that constant to the logits of the five family tokens (<ILLUSTRATOR> <SELF_CONTACT>
 <HANDS_TOGETHER> <POSTURE> <HEAD>) at every step of the adapter modes v0 and no-persona (plan.md "Control",
-the logit-bias backstop); --split val generates the val people instead of the test people (for choosing it).
+the logit-bias backstop); on a codebook corpus (no family tokens) it biases every behavior token but the latency ones,
+and it also applies in the insertion pass of two-stage and insert-real (the inserter's rate calibration); --split val generates the val people instead of the test people (for choosing it).
 Sampling: temperature 0.7, top-p 0.9, max 120 new tokens, batched with left padding. Thinking off.
 Outputs under --out: <mode>.jsonl (participant, example id, mode, dial_setting, text, tokens, n_words),
 <mode>_sweep_<dial>.jsonl, run.json (model, adapter, commit, timings per mode).
@@ -171,6 +172,7 @@ def main():
     ap.add_argument("--token-bias", type=float, default=0.0, help="logit bias on the five family tokens in the v0 and no-persona modes")
     ap.add_argument("--feeling", help="force the assistant turn to start with 'feeling: The participant was <this>' in the v0 and no-persona modes (the emotion test); 'none' is the unforced control under the same file naming")
     ap.add_argument("--text-model", help="two-stage: a separate base model writes the words (stage 1) instead of the adapter's base with the adapter off; its output file is two-stage-<short name>.jsonl")
+    ap.add_argument("--text-style", default="plain", choices=["plain", "casual"], help="two-stage stage 1 prompt: plain (spoken words, one to three short sentences) or casual (transcript-like, fillers, fragments, short turns allowed), round 3 of the 2026-10-19 loop")
     ap.add_argument("--insert-temp", type=float, default=1.0, help="two-stage insertion pass temperature (the words were sampled at 0.7)")
     ap.add_argument("--insert-top-p", type=float, default=1.0, help="two-stage insertion pass top-p")
     ap.add_argument("--batch", type=int, default=16)
@@ -208,7 +210,8 @@ def main():
     model.resize_token_embeddings(len(tok_ad))
     model = PeftModel.from_pretrained(model, a.adapter).eval()
     new_ids = tok_ad.convert_tokens_to_ids(list(tokens))
-    bias = (tok_ad.convert_tokens_to_ids(FAMILY), a.token_bias) if a.token_bias else None
+    fam = [t for t in FAMILY if t in tok_ad.get_vocab()]
+    bias = ((tok_ad.convert_tokens_to_ids(fam) if fam else [i for i in new_ids if not tok_ad.convert_ids_to_tokens(i).startswith("<LAT_")]), a.token_bias) if a.token_bias else None  # codebook corpora: every behavior token but latency
     prefill = "" if not a.feeling else "" if a.feeling == "none" else f"feeling: The participant was {a.feeling}\n"
     timings["load_s"] = round(time.time() - t0, 1)
 
@@ -255,9 +258,11 @@ def main():
             elif mode == "insert-real":  # the motion model alone: the person's real words, tokens stripped, the adapter places its own tokens
                 fixed = [token_re(tokens).sub("", e["messages"][-1]["content"]).replace("feeling:", "").strip() or "mm-hm" for e in turns]
                 fixed = [re.sub(r"^The (participant|speaker) (was|is) [^\n]*\n", "", f).strip() or "mm-hm" for f in fixed]
-                texts = generate(model, tok_ad, msg_lists, a, fixed=fixed, token_ids=new_ids)
+                texts = generate(model, tok_ad, msg_lists, a, fixed=fixed, token_ids=new_ids, bias=bias)
             elif mode == "two-stage":
-                plain = [[dict(m[0], content=m[0]["content"] + " Reply with the spoken words only, one to three short sentences as in casual conversation. No stage directions, no asterisks, no descriptions of actions or tone.")] + m[1:] for m in msg_lists]
+                style = (" Reply with the spoken words only, one to three short sentences as in casual conversation. No stage directions, no asterisks, no descriptions of actions or tone." if a.text_style == "plain" else
+                         " Reply the way this exact person talks in a real recorded conversation, as a transcript: casual, with fillers like 'I mean', 'you know', 'like', 'yeah', fragments and restarts are fine, often very short (a single 'Yeah.' or 'Mm-hmm.' is a normal reply, and most replies are under fifteen words). Spoken words only. No stage directions, no asterisks, no descriptions of actions or tone.")
+                plain = [[dict(m[0], content=m[0]["content"] + style)] + m[1:] for m in msg_lists]
                 if a.text_model:
                     if text_model is None:
                         text_tok = AutoTokenizer.from_pretrained(a.text_model); text_model = AutoModelForCausalLM.from_pretrained(a.text_model, dtype=dtype).to(a.device).eval()
@@ -266,7 +271,7 @@ def main():
                     with model.disable_adapter():
                         stage1 = generate(model, tok_base, plain, a, suppress=new_ids)
                 fixed = [token_re(tokens).sub("", s).strip() or "mm-hm" for s in stage1]
-                texts = generate(model, tok_ad, msg_lists, a, fixed=fixed, token_ids=new_ids)
+                texts = generate(model, tok_ad, msg_lists, a, fixed=fixed, token_ids=new_ids, bias=bias)
             for j, (e, t) in enumerate(zip(turns, texts)):
                 toks = token_re(tokens).findall(t)
                 rows.append({"participant": e["participant"], "id": f"{e['file_id']}:{e['turn']}", "mode": mode, "dial_setting": setting, "token_bias": a.token_bias, "feeling": a.feeling,
@@ -275,6 +280,8 @@ def main():
         name = f"{mode}_sweep_{a.dial_sweep}" if a.dial_sweep else mode
         if mode == "two-stage" and a.text_model:
             name += "-" + a.text_model.split("/")[-1].lower().replace("qwen3.5-", "")
+        if mode == "two-stage" and a.text_style != "plain":
+            name += "-" + a.text_style
         if a.feeling:
             name += "_feeling_" + re.sub(r"[^a-z]+", "_", a.feeling.lower()).strip("_")
         with open(a.out / f"{name}.jsonl", "w") as fh:
