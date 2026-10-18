@@ -55,3 +55,4 @@ This folder is a uv project (`uv init --app` once; `uv add <dep>`; run with `uv 
 - `analyses/score_insertion.py` — motion model on the real words (generate.py --mode insert-real): gap precision and recall within one word, exact gap, token and kind precision, random-placement floor; report 2026-10-19-insert-real.
 - `analyses/emotion_spread.py` — face-model emotion per frame, per unit and per token (valence and arousal spread, non-neutral share, variance explained by token and person); report 2026-10-19-emotion-spread.
 - `analyses/emotion_in_motion.py` — per behavior token, motion features of a unit predict its person-centered valence and arousal on held-out people (AUC with a shuffled floor, R^2); report 2026-10-19-emotion-in-motion.
+- `analyses/emotion_transfer.py` — emotion reader trained on one behavior group (illustrator, adaptor, posture) and tested on another, held-out people; report 2026-10-19-emotion-in-motion/transfer.
