@@ -279,7 +279,9 @@ def main():
                 else:
                     with model.disable_adapter():
                         stage1 = generate(model, tok_base, plain, a, suppress=new_ids)
-                fixed = [token_re(tokens).sub("", s).strip() or "mm-hm" for s in stage1]
+                # the writer sometimes ignores the instruction and writes "<PAUSE>", "*pauses*" or "[laughs]"; those are not words and the
+                # adapter would insert tokens inside them, so stage directions and anything in angle brackets are stripped before stage 2
+                fixed = [re.sub(r"\s+", " ", re.sub(r"<[^<>]*>|\*[^*\n]*\*|\[[^\]\n]*\]|\([^)\n]*\)", " ", token_re(tokens).sub("", s))).strip() or "mm-hm" for s in stage1]
                 texts = generate(model, tok_ad, msg_lists, a, fixed=fixed, token_ids=new_ids, bias=bias)
             for j, (e, t) in enumerate(zip(turns, texts)):
                 toks = token_re(tokens).findall(t)
