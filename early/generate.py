@@ -16,6 +16,8 @@ For every test participant (41), --n-per-person turns sampled with seed 0 (turns
               then the adapter model inserts tokens into that fixed text: a constrained second pass
               whose logits are masked at every step to the next piece of the fixed text or one of the
               20 tokens (EOS once the text is spent).
+  insert-real the motion model alone: the person's real words with the tokens stripped, the adapter places its own
+              tokens through the turn (scored against the real stream by score_insertion.py).
   real        the corpus's own assistant turns for the same sampled ids (no model; the ceiling).
 --dial-sweep <dial> instead generates the same turns under the first --mode with that dial at its
 5th / 25th / 50th / 75th / 95th percentile over participants (dials_per_participant.csv), the other
@@ -43,7 +45,7 @@ from lib.seamless import D  # noqa: E402
 PERSONA_SPLIT = " This person "
 DIALS = ["gesture_rate", "adaptor_share", "amplitude", "pre_answer_latency_s", "intra_turn_pauses_per_100w"]
 LEVELS = [5, 25, 50, 75, 95]
-MODES = ["v0", "no-persona", "prompted", "two-stage", "real"]
+MODES = ["v0", "no-persona", "prompted", "two-stage", "insert-real", "real"]
 FAMILY = ["<ILLUSTRATOR>", "<SELF_CONTACT>", "<HANDS_TOGETHER>", "<POSTURE>", "<HEAD>"]
 CHAT_SPECIAL = re.compile(r"<\|[^|]*\|>")
 
@@ -250,6 +252,10 @@ def main():
                     m[0]["content"] = prompted_system(m[0]["content"], tokens, shots)
                 with model.disable_adapter():
                     texts = generate(model, tok_base, msg_lists, a, suppress=new_ids)
+            elif mode == "insert-real":  # the motion model alone: the person's real words, tokens stripped, the adapter places its own tokens
+                fixed = [token_re(tokens).sub("", e["messages"][-1]["content"]).replace("feeling:", "").strip() or "mm-hm" for e in turns]
+                fixed = [re.sub(r"^The (participant|speaker) (was|is) [^\n]*\n", "", f).strip() or "mm-hm" for f in fixed]
+                texts = generate(model, tok_ad, msg_lists, a, fixed=fixed, token_ids=new_ids)
             elif mode == "two-stage":
                 plain = [[dict(m[0], content=m[0]["content"] + " Reply with the spoken words only, one to three short sentences as in casual conversation. No stage directions, no asterisks, no descriptions of actions or tone.")] + m[1:] for m in msg_lists]
                 if a.text_model:
@@ -265,7 +271,7 @@ def main():
                 toks = token_re(tokens).findall(t)
                 rows.append({"participant": e["participant"], "id": f"{e['file_id']}:{e['turn']}", "mode": mode, "dial_setting": setting, "token_bias": a.token_bias, "feeling": a.feeling,
                              "text": t, "tokens": toks, "n_words": len(token_re(tokens).sub("", t).split()),
-                             **({"stage1_text": fixed[j]} if mode == "two-stage" else {})})
+                             **({"stage1_text": fixed[j]} if mode in ("two-stage", "insert-real") else {})})
         name = f"{mode}_sweep_{a.dial_sweep}" if a.dial_sweep else mode
         if mode == "two-stage" and a.text_model:
             name += "-" + a.text_model.split("/")[-1].lower().replace("qwen3.5-", "")
