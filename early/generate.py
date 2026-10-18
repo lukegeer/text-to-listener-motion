@@ -173,7 +173,7 @@ def main():
     ap.add_argument("--bias-prefixes", default="", help="comma-separated token prefixes the bias applies to on codebook corpora, e.g. '<C,<H' for body and head only; default every behavior token but latency")
     ap.add_argument("--feeling", help="force the assistant turn to start with 'feeling: The participant was <this>' in the v0 and no-persona modes (the emotion test); 'none' is the unforced control under the same file naming")
     ap.add_argument("--text-model", help="two-stage: a separate base model writes the words (stage 1) instead of the adapter's base with the adapter off; its output file is two-stage-<short name>.jsonl")
-    ap.add_argument("--text-style", default="plain", choices=["plain", "casual"], help="two-stage stage 1 prompt: plain (spoken words, one to three short sentences) or casual (transcript-like, fillers, fragments, short turns allowed), round 3 of the 2026-10-19 loop")
+    ap.add_argument("--text-style", default="plain", choices=["plain", "casual", "examples"], help="two-stage stage 1 prompt: plain (spoken words, one to three short sentences) or casual (transcript-like, fillers, fragments, short turns allowed), round 3 of the 2026-10-19 loop")
     ap.add_argument("--insert-temp", type=float, default=1.0, help="two-stage insertion pass temperature (the words were sampled at 0.7)")
     ap.add_argument("--insert-top-p", type=float, default=1.0, help="two-stage insertion pass top-p")
     ap.add_argument("--batch", type=int, default=16)
@@ -265,6 +265,12 @@ def main():
             elif mode == "two-stage":
                 style = (" Reply with the spoken words only, one to three short sentences as in casual conversation. No stage directions, no asterisks, no descriptions of actions or tone." if a.text_style == "plain" else
                          " Reply the way this exact person talks in a real recorded conversation, as a transcript: casual, with fillers like 'I mean', 'you know', 'like', 'yeah', fragments and restarts are fine, often very short (a single 'Yeah.' or 'Mm-hmm.' is a normal reply, and most replies are under fifteen words). Spoken words only. No stage directions, no asterisks, no descriptions of actions or tone.")
+                if a.text_style == "examples":  # casual instruction plus real replies from training people as length and style examples
+                    train = [json.loads(l) for l in open(a.corpus / "train.jsonl")]
+                    ex = random.Random(a.seed).sample([token_re(tokens).sub("", e["messages"][-1]["content"]).replace("feeling:", "").strip() for e in train], 400)
+                    ex = [re.sub(r"^The (participant|speaker) (was|is) [^\n]*\n", "", x).strip() for x in ex]
+                    ex = [x for x in ex if x][:12]
+                    style += " Real replies from this corpus, to match in length and style:\n" + "\n".join(f"- {x}" for x in ex)
                 plain = [[dict(m[0], content=m[0]["content"] + style)] + m[1:] for m in msg_lists]
                 if a.text_model:
                     if text_model is None:
