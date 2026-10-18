@@ -81,8 +81,8 @@ def main():
             for t in toks:
                 d[int(rng.integers(0, n + 1))].append(t)
             G[list(R)[i]] = (d, n)
-        pairs = [(G[i][0], R[i][0]) for i in R]; fl.append(score(pairs, a.slack))
-    e = dict(model="floor: real tokens in random gaps", **{k: round(float(np.mean([f[k] for f in fl])), 4) for k in fl[0]}, exact_gap_precision=None, exact_gap_recall=None,
+        pairs = [(G[i][0], R[i][0]) for i in R]; fl.append(score(pairs, a.slack)); fl[-1].update({f"exact_gap_{k}": score(pairs, 0)[f"gap_{k}"] for k in ("precision", "recall")})
+    e = dict(model="floor: real tokens in random gaps", **{k: round(float(np.mean([f[k] for f in fl])), 4) for k in fl[0]},
              tokens_per_100_words=round(100 * sum(real_counts.values()) / sum(n for _, n in R.values()), 2), distinct_tokens=len(real_counts), js_from_real=0.0)
     res["models"]["floor"] = e; rows.append(e); print(e)
     with open(a.out / "tables" / "insertion.csv", "w", newline="") as fh:
