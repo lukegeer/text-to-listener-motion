@@ -10,8 +10,9 @@ plain name's sub-words (input rows scaled to the mean norm of the existing rows)
   stage 1  --warmup-steps steps with only the new rows trainable (lr --lr-tokens);
   stage 2  LoRA + new rows, --epochs passes over train.jsonl (or --max-steps), lr --lr / --lr-tokens.
 Loss on the final assistant message only (--behavior-weight w > 1 counts the new-token targets w times in the cross entropy;
---insert-only trains the separate motion model: at each position the softmax runs over the given next word piece and the behavior tokens only, so
-the model learns where tokens go in text it did not write and never learns the words; the eval loss stays the plain one, a monitor only). Conditioning dropout --cond-dropout blanks the dials in
+--insert-only trains the separate motion model: at each position the softmax runs over the behavior tokens plus the next word piece (at a token
+position, the word piece that follows the token run, so inserting a token competes with going on with the words), the assistant text glued by
+train.glue; the model learns where tokens go in text it did not write and never learns the words; the eval loss stays the plain one, a monitor only). Conditioning dropout --cond-dropout blanks the dials in
 the system prompt (keeps the sentence before "This person"); examples flagged text_only have every
 <TOKEN> stripped from their assistant messages. Eval loss on --eval-n val examples every
 --eval-every steps. Saves adapter + new rows + tokenizer to <out>/adapter, log.jsonl, run.json.
@@ -39,7 +40,7 @@ def glue(text):
     return re.sub(r" ?(<[A-Z_][A-Z_0-9]*>)", r"\1", " " + text.strip())
 
 
-def encode(tok, ex, rng, cond_dropout, max_len):
+def encode(tok, ex, rng, cond_dropout, max_len, glue_tokens=False):
     msgs = [dict(m) for m in ex["messages"]]
     if rng.random() < cond_dropout:
         msgs[0]["content"] = msgs[0]["content"].split(PERSONA_SPLIT)[0]
@@ -49,7 +50,7 @@ def encode(tok, ex, rng, cond_dropout, max_len):
                 m["content"] = TOKEN_RE.sub("", m["content"]).strip()
     prefix = tok.apply_chat_template(msgs[:-1], tokenize=False, add_generation_prompt=True, enable_thinking=False)
     p = tok(prefix, add_special_tokens=False).input_ids
-    t = tok(glue(msgs[-1]["content"]) + tok.eos_token + "\n", add_special_tokens=False).input_ids
+    t = tok((glue(msgs[-1]["content"]) if glue_tokens else msgs[-1]["content"]) + tok.eos_token + "\n", add_special_tokens=False).input_ids
     if len(p) + len(t) > max_len:
         return None
     return p + t, [-100] * len(p) + t
@@ -154,8 +155,8 @@ def main():
 
     train = load(a.corpus / "train.jsonl", a.min_words); rng.shuffle(train)
     val = load(a.corpus / "val.jsonl", a.min_words); rng.shuffle(val)
-    val_enc = [e for e in (encode(tok, x, random.Random(1), 0.0, a.max_len) for x in val[:a.eval_n]) if e]
-    enc = [e for e in (encode(tok, x, rng, a.cond_dropout, a.max_len) for x in train) if e]
+    val_enc = [e for e in (encode(tok, x, random.Random(1), 0.0, a.max_len, a.insert_only) for x in val[:a.eval_n]) if e]
+    enc = [e for e in (encode(tok, x, rng, a.cond_dropout, a.max_len, a.insert_only) for x in train) if e]
     say(event="data", train=len(train), train_encoded=len(enc), dropped_too_long=len(train) - len(enc), val_eval=len(val_enc),
         mean_tokens=round(sum(len(x) for x, _ in enc) / len(enc), 1))
     steps_total = a.max_steps or a.epochs * math.ceil(len(enc) / (a.batch * a.grad_accum))
@@ -172,10 +173,13 @@ def main():
         ids, lab, att = collate(b, tok.pad_token_id, a.device)
         if a.insert_only:  # softmax restricted to {next word piece} + behavior tokens, the decode-time choice of the inserter
             logits = model(input_ids=ids, attention_mask=att).logits[:, :-1].float(); tgt = lab[:, 1:]
-            valid = tgt != -100; t = tgt.clamp(min=0)
-            lt = logits.gather(-1, t[..., None])[..., 0]
-            extra = torch.where(torch.isin(t, new_ids_t), torch.full_like(lt, float("-inf")), lt)  # the word piece joins the set unless the target is itself a token
-            denom = torch.logsumexp(torch.cat([logits[..., new_ids_t], extra[..., None]], -1), -1)
+            valid = tgt != -100; t = tgt.clamp(min=0); L = t.shape[1]
+            is_word = valid & ~torch.isin(t, new_ids_t)  # word pieces and EOS
+            pos = torch.arange(L, device=t.device).expand_as(t)
+            nxt = torch.flip(torch.cummin(torch.flip(torch.where(is_word, pos, L - 1), [1]), 1).values, [1])  # index of the next word piece at or after each position
+            comp = t.gather(1, nxt)  # the word piece a token would have to beat (at a word position it is the target itself)
+            lt = logits.gather(-1, t[..., None])[..., 0]; lc = logits.gather(-1, comp[..., None])[..., 0]
+            denom = torch.logsumexp(torch.cat([logits[..., new_ids_t], lc[..., None]], -1), -1)
             loss = ((denom - lt) * valid).sum() / valid.sum().clamp(min=1)
         elif a.behavior_weight == 1.0:
             loss = model(input_ids=ids, attention_mask=att, labels=lab).loss

@@ -169,6 +169,8 @@ def main():
     from transformers import AutoModelForCausalLM, AutoTokenizer
     from peft import PeftModel
     tok = AutoTokenizer.from_pretrained(a.adapter)
+    rj = Path(a.adapter).parent / "run.json"  # an inserter (train.py --insert-only) was trained on glued text, score it the same way
+    glue_tokens = rj.exists() and json.load(open(rj)).get("args", {}).get("insert_only") == "True"
     dtype = torch.bfloat16 if a.device == "cuda" else torch.float32
     model = AutoModelForCausalLM.from_pretrained(a.model, dtype=dtype).to(a.device)
     model.resize_token_embeddings(len(tok))
@@ -185,7 +187,7 @@ def main():
             ex = e
             if strip_persona:
                 ex = dict(e, messages=[dict(e["messages"][0], content=e["messages"][0]["content"].split(PERSONA_SPLIT)[0])] + e["messages"][1:])
-            r = encode(tok, ex, random.Random(0), 0.0, a.max_len)
+            r = encode(tok, ex, random.Random(0), 0.0, a.max_len, glue_tokens)
             if r is None:
                 continue
             if not strip_persona:
