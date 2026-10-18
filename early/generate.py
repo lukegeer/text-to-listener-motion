@@ -18,6 +18,10 @@ For every test participant (41), --n-per-person turns sampled with seed 0 (turns
               20 tokens (EOS once the text is spent).
   insert-real the motion model alone: the person's real words with the tokens stripped, the adapter places its own
               tokens through the turn (scored against the real stream by score_insertion.py).
+  listen-real the listener alone (corpus v7): <PARTNER> is prefilled, the partner's real words and pause tokens are forced
+              up to <SELF> in the training grammar (ListenText: a lone space announces an own token), the adapter places
+              its own body and head tokens among them; nothing after <SELF> is generated (score_insertion.py --span
+              listen). Turns without a partner span get a one-word dummy and are dropped there.
   real        the corpus's own assistant turns for the same sampled ids (no model; the ceiling).
 --dial-sweep <dial> instead generates the same turns under the first --mode with that dial at its
 5th / 25th / 50th / 75th / 95th percentile over participants (dials_per_participant.csv), the other
@@ -46,7 +50,8 @@ from lib.seamless import D  # noqa: E402
 PERSONA_SPLIT = " This person "
 DIALS = ["gesture_rate", "adaptor_share", "amplitude", "pre_answer_latency_s", "intra_turn_pauses_per_100w"]
 LEVELS = [5, 25, 50, 75, 95]
-MODES = ["v0", "no-persona", "prompted", "two-stage", "insert-real", "real"]
+MODES = ["v0", "no-persona", "prompted", "two-stage", "insert-real", "listen-real", "real"]
+PARTNER_RE = re.compile(r"<PARTNER>(.*?)<SELF>", re.S)
 FAMILY = ["<ILLUSTRATOR>", "<SELF_CONTACT>", "<HANDS_TOGETHER>", "<POSTURE>", "<HEAD>"]
 CHAT_SPECIAL = re.compile(r"<\|[^|]*\|>")
 
@@ -116,6 +121,44 @@ class FixedText:
         return scores + mask
 
 
+class ListenText:
+    """Logits mask for the listener pass on corpus v7, in the grammar the model was trained on: the partner's pieces
+    (texts, without the lone-space pieces) are forced in order; a token is announced by the lone space piece, so after a
+    word the choice is the next word piece or a space, after a space only an own token or the next given special
+    (pause, <SELF>) is allowed; EOS once <SELF> is spent. At most max_run own tokens per gap, never the same one twice."""
+
+    def __init__(self, texts, token_ids, given_ids, space, eos, prompt_len, max_run=2):
+        self.texts, self.token_ids, self.given, self.space, self.eos, self.prompt_len, self.max_run = texts, list(token_ids), set(given_ids), space, eos, prompt_len, max_run
+        self.tok_set = set(token_ids)
+
+    def __call__(self, input_ids, scores):
+        mask = torch.full_like(scores, float("-inf"))
+        for i in range(scores.shape[0]):
+            gen = input_ids[i, self.prompt_len:].tolist()
+            k = sum(g not in self.tok_set and g != self.space for g in gen)  # forced pieces consumed
+            j = len(gen) - 1; run = 0
+            while j >= 0 and (gen[j] in self.tok_set or gen[j] == self.space):
+                run += gen[j] in self.tok_set; j -= 1
+            used = {g for g in gen[j + 1:] if g in self.tok_set}
+            nxt = self.texts[i][k] if k < len(self.texts[i]) else None
+            if gen and gen[-1] == self.eos:
+                mask[i, self.eos] = 0
+            elif gen and gen[-1] == self.space:
+                if run < self.max_run:
+                    mask[i, [t for t in self.token_ids if t not in used]] = 0
+                if nxt in self.given:
+                    mask[i, nxt] = 0
+            elif nxt is None:
+                mask[i, self.eos] = 0
+            elif nxt in self.given:
+                mask[i, self.space] = 0
+            else:
+                mask[i, nxt] = 0
+                if run < self.max_run:
+                    mask[i, self.space] = 0
+        return scores + mask
+
+
 class TokenBias:
     """Adds a constant to the logits of the given token ids at every step."""
 
@@ -128,7 +171,7 @@ class TokenBias:
 
 
 @torch.no_grad()
-def generate(model, tok, msg_lists, a, fixed=None, token_ids=None, suppress=None, bias=None, prefill=""):
+def generate(model, tok, msg_lists, a, fixed=None, token_ids=None, suppress=None, bias=None, prefill="", given_ids=None):
     """Batched generation; returns one decoded string per message list, in order. prefill is text the
     assistant turn starts with (the forced feeling line); it is part of the returned string."""
     tok.padding_side = "left"
@@ -141,9 +184,14 @@ def generate(model, tok, msg_lists, a, fixed=None, token_ids=None, suppress=None
         kw = dict(do_sample=True, temperature=0.7, top_p=0.9, max_new_tokens=a.max_new_tokens, pad_token_id=tok.pad_token_id)
         if fixed is not None:
             kw.update(temperature=a.insert_temp, top_p=a.insert_top_p)  # the insertion pass: nucleus sampling at 0.9 drops every token once the word piece alone passes 0.9
-            texts = [tok(" " + fixed[i], add_special_tokens=False).input_ids for i in idx]
-            kw["logits_processor"] = [FixedText(texts, token_ids, tok.eos_token_id, enc.input_ids.shape[1], lat_ids=[t for t in token_ids if tok.convert_ids_to_tokens(t).startswith("<LAT_")])]
-            kw["max_new_tokens"] = max(len(t) for t in texts) + a.max_new_tokens
+            if given_ids is not None:  # the listener pass (ListenText): forced pieces without the lone spaces, which the grammar supplies
+                space = tok(" <SELF>", add_special_tokens=False).input_ids[0]
+                texts = [[t for t in tok(" " + fixed[i], add_special_tokens=False).input_ids if t != space] for i in idx]
+                kw["logits_processor"] = [ListenText(texts, token_ids, given_ids, space, tok.eos_token_id, enc.input_ids.shape[1])]
+            else:
+                texts = [tok(" " + fixed[i], add_special_tokens=False).input_ids for i in idx]
+                kw["logits_processor"] = [FixedText(texts, token_ids, tok.eos_token_id, enc.input_ids.shape[1], lat_ids=[t for t in token_ids if tok.convert_ids_to_tokens(t).startswith("<LAT_")])]
+            kw["max_new_tokens"] = 2 * max(len(t) for t in texts) + a.max_new_tokens
         if suppress:
             kw["suppress_tokens"] = suppress
         if bias:
@@ -262,6 +310,13 @@ def main():
                 fixed = [token_re(tokens).sub("", e["messages"][-1]["content"]).replace("feeling:", "").strip() or "mm-hm" for e in turns]
                 fixed = [re.sub(r"^The (participant|speaker) (was|is) [^\n]*\n", "", f).strip() or "mm-hm" for f in fixed]
                 texts = generate(model, tok_ad, msg_lists, a, fixed=fixed, token_ids=new_ids, bias=bias)
+            elif mode == "listen-real":  # the listener alone: the partner's real words and pauses given, the adapter's own body and head tokens placed among them
+                own_re = token_re([t for t in tokens if not t.startswith("<PAUSE_") and t not in ("<PARTNER>", "<SELF>")])
+                spans = [PARTNER_RE.search(e["messages"][-1]["content"]) for e in turns]
+                fixed = [re.sub(r"\s+", " ", own_re.sub("", m.group(1))).strip() + " <SELF>" if m else "mm-hm <SELF>" for m in spans]
+                listen_ids = [i for i in new_ids if tok_ad.convert_ids_to_tokens(i).startswith(("<C", "<H", "<END_B"))]
+                given_ids = [i for i in new_ids if tok_ad.convert_ids_to_tokens(i).startswith(("<PAUSE_", "<SELF>"))]
+                texts = generate(model, tok_ad, msg_lists, a, fixed=fixed, token_ids=listen_ids, bias=bias, prefill="<PARTNER>", given_ids=given_ids)
             elif mode == "two-stage":
                 style = (" Reply with the spoken words only, one to three short sentences as in casual conversation. No stage directions, no asterisks, no descriptions of actions or tone." if a.text_style == "plain" else
                          " Reply the way this exact person talks in a real recorded conversation, as a transcript: casual, with fillers like 'I mean', 'you know', 'like', 'yeah', fragments and restarts are fine, often very short (a single 'Yeah.' or 'Mm-hmm.' is a normal reply, and most replies are under fifteen words). Spoken words only. No stage directions, no asterisks, no descriptions of actions or tone.")
@@ -287,7 +342,7 @@ def main():
                 toks = token_re(tokens).findall(t)
                 rows.append({"participant": e["participant"], "id": f"{e['file_id']}:{e['turn']}", "mode": mode, "dial_setting": setting, "token_bias": a.token_bias, "feeling": a.feeling,
                              "text": t, "tokens": toks, "n_words": len(token_re(tokens).sub("", t).split()),
-                             **({"stage1_text": fixed[j]} if mode in ("two-stage", "insert-real") else {})})
+                             **({"stage1_text": fixed[j]} if mode in ("two-stage", "insert-real", "listen-real") else {})})
         name = f"{mode}_sweep_{a.dial_sweep}" if a.dial_sweep else mode
         if mode == "two-stage" and a.text_model:
             name += "-" + a.text_model.split("/")[-1].lower().replace("qwen3.5-", "")

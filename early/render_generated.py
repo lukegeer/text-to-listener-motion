@@ -13,6 +13,8 @@ the turn, a head token <Hnnn> the same on the head channel. Each movement is ren
 cluster (codebook tables), the same person's when they have one, else anyone's, chosen for the closest duration,
 time-stretched to fit but never played faster than real time (the turn stretches instead), pelvis-aligned to the person's still frame at the turn start; head units move only the head
 joints relative to the neck. Between movements the figure holds that still frame. Five-frame blends at joins.
+--span listen plays the partner span of a corpus v7 turn (generate.py --mode listen-real): the real panel is the
+listener's own skeleton while the partner's previous run is said, the model panel its listening tokens over those words.
 Writes figures/<id>.mp4 (front view, both panels, captions) and figures/<id>.png (eight frames each) plus
 results.json with the timelines.
 
@@ -29,10 +31,11 @@ from matplotlib.animation import FFMpegWriter  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from lib.seamless import D, FPS, words  # noqa: E402
+from lib.seamless import D, FPS, partner_id, words  # noqa: E402
 from render_strips import draw  # noqa: E402
 
 HEAD_JOINTS = [12, 15, 22, 55, 56, 57, 58, 59]
+PARTNER_RE = re.compile(r"<PARTNER>(.*?)<SELF>", re.S)
 NECK = 12
 
 
@@ -148,6 +151,7 @@ def main():
     ap.add_argument("--joints", type=Path, default=D / "seamless_joints"); ap.add_argument("--poses", type=Path, default=D / "seamless_pose")
     ap.add_argument("--mode", default="v0", help="which generate.py file under --gen to play (v0 joint, two-stage-9b separated)")
     ap.add_argument("--ids", nargs="+", required=True); ap.add_argument("--word-s", type=float, default=0.3); ap.add_argument("--pause-s", type=float, default=0.4)
+    ap.add_argument("--span", choices=["all", "listen"], default="all", help="listen: the partner span of a corpus v7 turn, the listener's own skeleton while the partner talks")
     ap.add_argument("--fps", type=int, default=15); ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args(); t0 = time.time(); rng = np.random.default_rng(a.seed)
@@ -161,12 +165,19 @@ def main():
     res = {}
     for tid in a.ids:
         e = test[tid]; g = gen[tid]; f = e["file_id"]; person = e["participant"]
-        JR = body.frames(f); rs, re_ = int(round(e["start_s"] * FPS)), int(round(e["end_s"] * FPS))
+        JR = body.frames(f)
+        text, real_text, span_s, span_e, wsrc = g["text"], e["messages"][-1]["content"], e["start_s"], e["end_s"], words(a.poses / f)
+        if a.span == "listen":  # the partner's previous run: its last n_partner_words words before the own turn
+            m = PARTNER_RE.search(text); text = m.group(1) if m else ""
+            m = PARTNER_RE.search(real_text); real_text = m.group(1) if m else ""
+            pws = [w for w in words(a.poses / partner_id(f, a.poses)) if w["start"] < e["start_s"]][-e["n_partner_words"]:]
+            span_s, span_e, wsrc = pws[0]["start"], e["start_s"], pws
+        rs, re_ = int(round(span_s * FPS)), int(round(span_e * FPS))
         # the real panel starts 0.5 s before the first word so the movement that leads the words is visible
         rs0 = max(0, rs - FPS // 2); real = JR[rs0:max(re_, rs0 + FPS)]
-        ws = [w for w in words(a.poses / f) if e["start_s"] - 0.5 <= w["start"] <= e["end_s"] + 0.05]
+        ws = [w for w in wsrc if span_s - 0.5 <= w["start"] <= span_e + 0.05]
         base = JR[rs0].copy()
-        tl, total = timeline(g["text"], tokens, a.word_s, a.pause_s)
+        tl, total = timeline(text, tokens, a.word_s, a.pause_s)
         JM, picks, total = model_motion(tl, total, base, person, body, head, rng)
         n = max(len(real), len(JM))
         pad = lambda J: np.concatenate([J, np.repeat(J[-1:], n - len(J), 0)]) if len(J) < n else J
@@ -174,7 +185,7 @@ def main():
         lo = np.minimum(real_p.reshape(-1, 3).min(0), JM_p.reshape(-1, 3).min(0)); hi = np.maximum(real_p.reshape(-1, 3).max(0), JM_p.reshape(-1, 3).max(0))
         xl, yl = (lo[0] - .1, hi[0] + .1), (-hi[1] - .1, -lo[1] + .1)
         emo = re.search(r"Right now.*", e["messages"][0]["content"]); emo = emo.group() if emo else "no face reading for this recording"
-        partner = e["messages"][-2]["content"]
+        partner = " ".join(w["word"] for w in wsrc) if a.span == "listen" else e["messages"][-2]["content"]
         fig = plt.figure(figsize=(9, 5.6)); axes = [fig.add_axes([0.02, 0.22, 0.47, 0.66]), fig.add_axes([0.51, 0.22, 0.47, 0.66])]
         fig.text(0.5, 0.955, f"Partner said: {partner[:110]}", ha="center", fontsize=8.5)
         fig.text(0.5, 0.915, emo, ha="center", fontsize=8, color="gray")
@@ -183,14 +194,14 @@ def main():
 
         def frame(fi):
             t = fi / FPS
-            for ax, J, title in ((axes[0], real_p, "what they really did"), (axes[1], JM_p, ("the joint model's turn" if a.mode == "v0" else "9B words + separate motion model") + ", played from real clips")):
+            for ax, J, title in ((axes[0], real_p, "what they really did" + (" while listening" if a.span == "listen" else "")), (axes[1], JM_p, ("the model listening" if a.span == "listen" else "the joint model's turn" if a.mode == "v0" else "9B words + separate motion model") + ", played from real clips")):
                 ax.cla(); draw(ax, J[min(fi, len(J) - 1)], "front"); ax.set_xlim(xl); ax.set_ylim(yl); ax.set_title(title, fontsize=9)
-            said_r = " ".join(w["word"] for w in ws if w["start"] - (e["start_s"] - 0.5) <= t)
+            said_r = " ".join(w["word"] for w in ws if w["start"] - (span_s - 0.5) <= t)
             cap[0].set_text(said_r[-160:]); said_m, now = caption(tl, t, names); cap[1].set_text(said_m[-160:]); now_txt[1].set_text(now)
             axes[0].text(0.02, 0.02, f"{t:.1f} s", transform=axes[0].transAxes, fontsize=7)
         step = max(1, FPS // a.fps)
         w = FFMpegWriter(fps=a.fps, codec="libx264", extra_args=["-pix_fmt", "yuv420p"])
-        stem = tid.replace(":", "_") + ("" if a.mode == "v0" else f"_{a.mode}")
+        stem = tid.replace(":", "_") + ("" if a.mode == "v0" else f"_{a.mode}") + ("_listen" if a.span == "listen" else "")
         with w.saving(fig, a.out / "figures" / f"{stem}.mp4", dpi=100):
             for fi in range(0, n, step):
                 frame(fi); w.grab_frame()
@@ -200,9 +211,9 @@ def main():
         for row, (J, lab) in enumerate(((real, "real"), (JM, "model"))):
             for k, fi in enumerate(np.linspace(0, len(J) - 1, 8).astype(int)):
                 draw(ax2[row, k], J[fi], "front"); ax2[row, k].set_xlim(xl); ax2[row, k].set_ylim(yl); ax2[row, k].set_title(f"{lab} {fi / FPS:.1f} s", fontsize=8)
-        fig.suptitle(f"{tid}  |  {emo}\nreal: {tokrx.sub(lambda m: '[' + names[m.group()] + ']', e['messages'][-1]['content'])[:150]}\nmodel: {tokrx.sub(lambda m: '[' + names[m.group()] + ']', g['text'])[:150]}", fontsize=8)
+        fig.suptitle(f"{tid}  |  {emo}\nreal: {tokrx.sub(lambda m: '[' + names[m.group()] + ']', real_text)[:150]}\nmodel: {tokrx.sub(lambda m: '[' + names[m.group()] + ']', text)[:150]}", fontsize=8)
         fig.tight_layout(); fig.savefig(a.out / "figures" / f"{stem}.png", dpi=80); plt.close(fig)
-        res[tid] = dict(real_s=round(len(real) / FPS, 2), model_s=round(total, 2), real_text=e["messages"][-1]["content"], model_text=g["text"], emotion=emo, picks=picks,
+        res[tid] = dict(real_s=round(len(real) / FPS, 2), model_s=round(total, 2), real_text=real_text, model_text=text, emotion=emo, picks=picks,
                         own_clips=sum(1 for p in picks if p["clip"] and p["clip"]["own"]), clips=sum(1 for p in picks if p["clip"]))
         print(tid, f"real {len(real) / FPS:.1f} s, model {total:.1f} s, clips {res[tid]['clips']} ({res[tid]['own_clips']} own) ({time.time() - t0:.0f} s)", flush=True)
     json.dump(res, open(a.out / ("results.json" if a.mode == "v0" else f"results_{a.mode}.json"), "w"), indent=1)

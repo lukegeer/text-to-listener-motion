@@ -9,7 +9,9 @@ real and generated tokens are bucketed by gap. Metrics over all turns: gap preci
 gap that really had one, within --slack gaps), token-exact precision and recall (same gap, same token), the same with
 kinds (body C, head H, pause, latency, end), tokens per 100 words, distinct tokens, Jensen-Shannon distance of the
 token mix, and a floor from random placement at the real rate (--floor-seeds). Several --gen files are scored side
-by side (one per model). Writes results.json, tables/insertion.csv, figures/insertion.png/pdf.
+by side (one per model). --span listen scores the listener on the dyadic corpus v7: only the partner span <PARTNER> ... <SELF>
+of each turn, with the given pause tokens removed from both streams, so a hit is an own body or head token placed in the
+partner's words where the real one was; turns without the span are dropped. Writes results.json, tables/insertion.csv, figures/insertion.png/pdf.
 
     uv run analyses/score_insertion.py --gen runs/eval/ins_real/ins_v6c/insert-real.jsonl runs/eval/ins_real/cb_v6/insert-real.jsonl --real runs/eval/ins_real/ins_v6c/real.jsonl --tokens corpus_v6/tokens.json --out <dir>
 """
@@ -18,6 +20,7 @@ from pathlib import Path
 
 import numpy as np
 
+PARTNER_RE = re.compile(r"<PARTNER>(.*?)<SELF>", re.S)
 KIND = lambda t: "body" if t.startswith("<C") else "head" if t.startswith("<H") else "pause" if t.startswith("<PAUSE") else "latency" if t.startswith("<LAT") else "end"
 
 
@@ -48,15 +51,20 @@ def score(pairs, slack, counts_only=False):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--gen", type=Path, nargs="+", required=True); ap.add_argument("--real", type=Path, required=True); ap.add_argument("--tokens", type=Path, required=True)
-    ap.add_argument("--names", nargs="*"); ap.add_argument("--slack", type=int, default=1); ap.add_argument("--floor-seeds", type=int, default=5); ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--names", nargs="*"); ap.add_argument("--span", choices=["all", "listen"], default="all", help="listen: the partner span of corpus v7 turns only"); ap.add_argument("--slack", type=int, default=1); ap.add_argument("--floor-seeds", type=int, default=5); ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args(); t0 = time.time()
     for sub in ("figures", "tables"):
         (a.out / sub).mkdir(parents=True, exist_ok=True)
     tokens = json.load(open(a.tokens)); rx = re.compile("|".join(re.escape(t) for t in tokens)); tokset = set(tokens)
-    real = {r["id"]: r for r in map(json.loads, open(a.real))}
-    R = {i: gaps(r["text"], rx, tokset) for i, r in real.items()}
+    def cut(text):
+        if a.span == "all":
+            return text
+        m = PARTNER_RE.search(text)
+        return re.sub(r"<PAUSE_[A-Z]+>", "", m.group(1)) if m else None
+    real = {r["id"]: r for r in map(json.loads, open(a.real)) if cut(r["text"]) is not None}
+    R = {i: gaps(cut(r["text"]), rx, tokset) for i, r in real.items()}
     names = a.names or [g.parent.name for g in a.gen]
-    res = dict(turns=len(real), slack=a.slack, models={}); rows = []
+    res = dict(turns=len(real), slack=a.slack, span=a.span, models={}); rows = []
     real_counts = collections.Counter(t for g, _ in R.values() for ts in g.values() for t in ts)
     def js(c):
         keys = sorted(set(real_counts) | set(c)); p = np.array([real_counts[k] for k in keys], float); q = np.array([c[k] for k in keys], float); p /= p.sum(); q /= max(1, q.sum()); m = (p + q) / 2
@@ -70,7 +78,7 @@ def main():
                  tokens_per_100_words=round(100 * sum(c.values()) / max(1, words), 2), distinct_tokens=len(c), js_from_real=round(js(c), 4))
         res["models"][name] = e; rows.append(e); print(e, flush=True)
     for g, name in zip(a.gen, names):
-        G = {r["id"]: gaps(r["text"], rx, tokset) for r in map(json.loads, open(g))}
+        G = {r["id"]: gaps(cut(r["text"]), rx, tokset) for r in map(json.loads, open(g)) if cut(r["text"]) is not None}
         summarize(name, G)
     # floor: the real tokens of each turn shuffled into random gaps (same count, same mix, random places), averaged over seeds
     fl = []

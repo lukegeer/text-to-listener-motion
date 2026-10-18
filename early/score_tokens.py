@@ -13,6 +13,9 @@ generated). At every position whose true next token is one of the corpus's speci
   top1/top5  rank of the true token among the special tokens
 and the same restricted to --choice-set (default the five family tokens): the "which movement"
 choice, which becomes "which codebook entry" on a codebook corpus. Perplexity = exp(ce).
+On the dyadic corpus v7 (<PARTNER> partner words <SELF> own turn) the partner's words, their pause tokens and the markers
+are given, so the positions are the speaker's own tokens only, and every method is also reported on the listening
+positions (inside the partner span) and the speaking positions (after <SELF>) separately.
 Baselines on the same positions from train.jsonl: unigram (token frequency) and bigram
 (token given the previous special token in the turn, <s> at the start), add-0.5 smoothing.
 --no-persona scores the same turns with the dials sentence cut from the system prompt.
@@ -33,14 +36,25 @@ from train.train import PERSONA_SPLIT, batches, collate, encode  # noqa: E402
 
 FAMILY = ["<ILLUSTRATOR>", "<SELF_CONTACT>", "<HANDS_TOGETHER>", "<POSTURE>", "<HEAD>"]
 TOKEN_RE = __import__("re").compile(r"<[A-Z_][A-Z_0-9]*>")  # family tokens and codebook entries like <C048>
+PARTNER_RE = __import__("re").compile(r"<PARTNER>(.*?)<SELF>", __import__("re").S)
+MARKERS = {"<PARTNER>", "<SELF>"}
+
+
+def own_tokens(text):
+    """[(token, listening)]: the speaker's own special tokens in order. Inside a corpus v7 partner span the partner's
+    pause tokens and the markers are given, not predicted, so they are left out; the rest is the own turn."""
+    m = PARTNER_RE.search(text)
+    if not m:
+        return [(t, False) for t in TOKEN_RE.findall(text)]
+    return [(t, True) for t in TOKEN_RE.findall(m.group(1)) if not t.startswith("<PAUSE_")] + [(t, False) for t in TOKEN_RE.findall(text[m.end():])]
 
 
 def token_runs(examples):
-    """Per assistant message: the list of special tokens in order."""
+    """Per assistant message: the list of the speaker's own special tokens in order."""
     for ex in examples:
         for m in ex["messages"]:
             if m["role"] == "assistant":
-                yield TOKEN_RE.findall(m["content"])
+                yield [t for t, _ in own_tokens(m["content"])]
 
 
 def ngram_tables(train, vocab, alpha=0.5):
@@ -74,9 +88,10 @@ def rank_of(probs, true_idx):
 
 
 @torch.no_grad()
-def score_model(model, tok, enc, ids_all, ids_choice, batch, device):
-    """enc: [(ids, labels, pos->prev token)]. Returns tallies for the full set and the choice set."""
-    all_t, choice_t = Tally(), Tally()
+def score_model(model, tok, enc, ids_all, ids_choice, batch, device, self_id=None):
+    """enc: [(ids, labels, pos->prev token)]. Returns tallies for the full set, the choice set, and the listening
+    (before <SELF>) and speaking positions of the full set and of the choice set."""
+    all_t, choice_t, listen_t, speak_t, lc_t, sc_t = Tally(), Tally(), Tally(), Tally(), Tally(), Tally()
     all_idx = {i: k for k, i in enumerate(ids_all)}; choice_idx = {i: k for k, i in enumerate(ids_choice)}
     all_ids = torch.tensor(ids_all, device=device); choice_ids = torch.tensor(ids_choice, device=device)
     for b in batches(enc, batch):
@@ -85,28 +100,33 @@ def score_model(model, tok, enc, ids_all, ids_choice, batch, device):
         rows, cols = torch.nonzero(torch.isin(lab, all_ids), as_tuple=True)  # positions whose next token is special
         if len(rows) == 0:
             continue
+        first_self = torch.full((lab.shape[0],), -1, device=device)  # no <SELF> in the turn: every position is speaking
+        if self_id is not None:
+            has = (lab == self_id).any(1); first_self[has] = (lab == self_id).int().argmax(1)[has]
         logits = model(input_ids=ids, attention_mask=att).logits[rows, cols].float()  # (n_pos, vocab) only
         lp = torch.log_softmax(logits, -1)
         for k in range(len(rows)):
             t = int(lab[rows[k], cols[k]]); ce_full = -float(lp[k, t])
             sub = torch.log_softmax(logits[k, all_ids], -1)
             all_t.add(ce_full, -float(sub[all_idx[t]]), rank_of(sub, all_idx[t]))
+            (listen_t if cols[k] < first_self[rows[k]] else speak_t).add(ce_full, -float(sub[all_idx[t]]), rank_of(sub, all_idx[t]))
             if t in choice_idx:
                 sub = torch.log_softmax(logits[k, choice_ids], -1)
                 choice_t.add(ce_full, -float(sub[choice_idx[t]]), rank_of(sub, choice_idx[t]))
-    return all_t, choice_t
+                (lc_t if cols[k] < first_self[rows[k]] else sc_t).add(ce_full, -float(sub[choice_idx[t]]), rank_of(sub, choice_idx[t]))
+    return dict(all=all_t.out(), choice=choice_t.out(), listening=listen_t.out(), speaking=speak_t.out(), listening_choice=lc_t.out(), speaking_choice=sc_t.out())
 
 
 def score_ngram(fn, positions, subset, choice):
-    all_t, choice_t = Tally(), Tally()
-    for prev, t in positions:
+    all_t, choice_t, listen_t, speak_t, lc_t, sc_t = Tally(), Tally(), Tally(), Tally(), Tally(), Tally()
+    for prev, t, listening in positions:
         p = {s: fn(prev, s, subset) for s in subset}
         ce = -math.log(p[t]); ranks = sorted(p.values(), reverse=True)
-        all_t.add(float("nan"), ce, ranks.index(p[t]))
+        all_t.add(float("nan"), ce, ranks.index(p[t])); (listen_t if listening else speak_t).add(float("nan"), ce, ranks.index(p[t]))
         if t in choice:
             q = {s: fn(prev, s, choice) for s in choice}; ranks = sorted(q.values(), reverse=True)
-            choice_t.add(float("nan"), -math.log(q[t]), ranks.index(q[t]))
-    return all_t, choice_t
+            choice_t.add(float("nan"), -math.log(q[t]), ranks.index(q[t])); (lc_t if listening else sc_t).add(float("nan"), -math.log(q[t]), ranks.index(q[t]))
+    return dict(all=all_t.out(), choice=choice_t.out(), listening=listen_t.out(), speaking=speak_t.out(), listening_choice=lc_t.out(), speaking_choice=sc_t.out())
 
 
 def main():
@@ -134,7 +154,7 @@ def main():
     (a.out / "tables").mkdir(parents=True, exist_ok=True); (a.out / "figures").mkdir(exist_ok=True)
     t0 = time.time(); rng = random.Random(a.seed)
 
-    tokens = json.load(open(a.corpus / "tokens.json")); vocab = set(tokens)
+    tokens = json.load(open(a.corpus / "tokens.json")); vocab = set(tokens) - MARKERS
     choice = [t for t in a.choice_set if t in vocab] or sorted(t for t in vocab if t.startswith(("<C", "<H")))  # codebook corpus: every cluster token of both streams
     test = [e for e in map(json.loads, open(a.corpus / f"{a.split}.jsonl")) if e["n_words"] >= a.min_words and e["n_behavior_tokens"] > 0]
     if a.n_per_person:
@@ -152,17 +172,16 @@ def main():
         positions = []
         for e in test:
             prev = "<s>"
-            for t in TOKEN_RE.findall(e["messages"][-1]["content"]):
+            for t, listening in own_tokens(e["messages"][-1]["content"]):
                 if t in vocab:
-                    positions.append((prev, t)); prev = t
+                    positions.append((prev, t, listening)); prev = t
         results = json.load(open(a.out / "results.json"))
         subset = sorted(vocab)
         for name, fn in (("unigram", unigram), ("bigram", bigram)):
-            all_t, ch_t = score_ngram(fn, positions, subset, choice)
-            results["methods"][name] = dict(all=all_t.out(), choice=ch_t.out())
+            results["methods"][name] = score_ngram(fn, positions, subset, choice)
         most = counts.most_common(1)[0][0] if counts else None
-        results.update(n_positions_ngram=len(positions), n_choice_positions=sum(t in choice for _, t in positions), most_common_token=most,
-                       most_common_share_test=round(sum(t == most for _, t in positions) / max(1, len(positions)), 4), baselines_recomputed=True)
+        results.update(n_positions_ngram=len(positions), n_choice_positions=sum(t in choice for _, t, _ in positions), most_common_token=most,
+                       most_common_share_test=round(sum(t == most for _, t, _ in positions) / max(1, len(positions)), 4), baselines_recomputed=True)
         json.dump(results, open(a.out / "results.json", "w"), indent=1)
         print(json.dumps({k: results["methods"][k] for k in ("unigram", "bigram")}, indent=1)); return
 
@@ -176,6 +195,7 @@ def main():
     model.resize_token_embeddings(len(tok))
     model = PeftModel.from_pretrained(model, a.adapter).eval()
     ids_all = tok.convert_tokens_to_ids(list(vocab)); ids_choice = tok.convert_tokens_to_ids(choice)
+    self_id = tok.convert_tokens_to_ids("<SELF>") if "<SELF>" in tok.get_vocab() else None
 
     kept = set()  # turns whose full prompt fits --max-len; the no-persona pass scores exactly these
 
@@ -195,40 +215,37 @@ def main():
             out.append((r[0], r[1], None))
             if not strip_persona:
                 prev = "<s>"
-                for t in TOKEN_RE.findall(e["messages"][-1]["content"]):
+                for t, listening in own_tokens(e["messages"][-1]["content"]):
                     if t in vocab:
-                        positions.append((prev, t)); prev = t
+                        positions.append((prev, t, listening)); prev = t
         return out, positions
 
     enc, positions = encoded(False)
     results = dict(n_turns=len(enc), n_people=len({e["participant"] for e in test}), n_positions=len(positions),
-                   n_choice_positions=sum(t in choice for _, t in positions), tokens=len(vocab), choice_set=choice,
-                   dropped_over_max_len=len(test) - len(enc), methods={})
-    all_t, ch_t = score_model(model, tok, enc, ids_all, ids_choice, a.batch, a.device)
-    results["methods"]["model"] = dict(all=all_t.out(), choice=ch_t.out())
+                   n_choice_positions=sum(t in choice for _, t, _ in positions), n_listening_positions=sum(l for _, _, l in positions),
+                   tokens=len(vocab), choice_set=choice, dropped_over_max_len=len(test) - len(enc), methods={})
+    results["methods"]["model"] = score_model(model, tok, enc, ids_all, ids_choice, a.batch, a.device, self_id)
     results["seconds_model"] = round(time.time() - t0, 1)
     if a.no_persona:
         enc_np, _ = encoded(True)
-        all_t, ch_t = score_model(model, tok, enc_np, ids_all, ids_choice, a.batch, a.device)
-        results["methods"]["no_persona"] = dict(all=all_t.out(), choice=ch_t.out())
+        results["methods"]["no_persona"] = score_model(model, tok, enc_np, ids_all, ids_choice, a.batch, a.device, self_id)
     subset = sorted(vocab)
     for name, fn in (("unigram", unigram), ("bigram", bigram)):
-        all_t, ch_t = score_ngram(fn, positions, subset, choice)
-        results["methods"][name] = dict(all=all_t.out(), choice=ch_t.out())
+        results["methods"][name] = score_ngram(fn, positions, subset, choice)
     most = counts.most_common(1)[0][0] if counts else None
     results["most_common_token"] = most
-    results["most_common_share_test"] = round(sum(t == most for _, t in positions) / max(1, len(positions)), 4)
+    results["most_common_share_test"] = round(sum(t == most for _, t, _ in positions) / max(1, len(positions)), 4)
     results["seconds"] = round(time.time() - t0, 1)
 
     with open(a.out / "tables" / "per_token.csv", "w", newline="") as f:
         w = csv.writer(f); w.writerow(["token", "name", "train_count", "test_count"])
-        tc = collections.Counter(t for _, t in positions)
+        tc = collections.Counter(t for _, t, _ in positions)
         for t in subset:
             w.writerow([t, tokens[t], counts[t], tc[t]])
     with open(a.out / "tables" / "methods.csv", "w", newline="") as f:
         w = csv.writer(f); w.writerow(["method", "set", "n", "ce_full", "ce_entry", "ppl_entry", "top1", "top5"])
         for m, d in results["methods"].items():
-            for s in ("all", "choice"):
+            for s in ("all", "choice", "listening", "speaking", "listening_choice", "speaking_choice"):
                 w.writerow([m, s] + [d[s][k] for k in ("n", "ce_full", "ce_entry", "ppl_entry", "top1", "top5")])
     json.dump(results, open(a.out / "results.json", "w"), indent=1)
     json.dump(dict(argv=sys.argv, args={k: str(v) for k, v in vars(a).items()}, start=t0, end=time.time(),

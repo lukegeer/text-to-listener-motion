@@ -40,7 +40,26 @@ def glue(text):
     return re.sub(r" ?(<[A-Z_][A-Z_0-9]*>)", r"\1", " " + text.strip())
 
 
-def encode(tok, ex, rng, cond_dropout, max_len, glue_tokens=False):
+PARTNER_RE = re.compile(r"<PARTNER>(.*?)<SELF>", re.S)
+
+
+def listen_labels(text, ids, offsets):
+    """Labels for the assistant text: the partner's words, their pause tokens and the <PARTNER> marker are given, not
+    predicted (-100); the speaker's own behavior tokens inside the partner span, the <SELF> marker and the own turn are predicted."""
+    m = PARTNER_RE.search(text)
+    if not m:
+        return list(ids)
+    lo, hi = m.start(), m.end(1)
+    keep = [(x.start() + m.start(1), x.start() + m.start(1) + len(x.group().rstrip())) for x in TOKEN_RE.finditer(m.group(1)) if not x.group().startswith("<PAUSE_")]
+    lab = []
+    for i, (s, e) in zip(ids, offsets):
+        inside = s < hi and e > lo
+        own = any(s < ke and e > ks for ks, ke in keep)
+        lab.append(-100 if inside and not own else i)
+    return lab
+
+
+def encode(tok, ex, rng, cond_dropout, max_len, glue_tokens=False, mask_partner=True):
     msgs = [dict(m) for m in ex["messages"]]
     if rng.random() < cond_dropout:
         msgs[0]["content"] = msgs[0]["content"].split(PERSONA_SPLIT)[0]
@@ -50,10 +69,12 @@ def encode(tok, ex, rng, cond_dropout, max_len, glue_tokens=False):
                 m["content"] = TOKEN_RE.sub("", m["content"]).strip()
     prefix = tok.apply_chat_template(msgs[:-1], tokenize=False, add_generation_prompt=True, enable_thinking=False)
     p = tok(prefix, add_special_tokens=False).input_ids
-    t = tok((glue(msgs[-1]["content"]) if glue_tokens else msgs[-1]["content"]) + tok.eos_token + "\n", add_special_tokens=False).input_ids
+    text = (glue(msgs[-1]["content"]) if glue_tokens else msgs[-1]["content"]) + tok.eos_token + "\n"
+    enc = tok(text, add_special_tokens=False, return_offsets_mapping=True)
+    t = enc.input_ids
     if len(p) + len(t) > max_len:
         return None
-    return p + t, [-100] * len(p) + t
+    return p + t, [-100] * len(p) + (listen_labels(text, t, enc.offset_mapping) if mask_partner else list(t))
 
 
 def batches(items, size):
@@ -117,6 +138,7 @@ def main():
     ap.add_argument("--cond-dropout", type=float, default=0.15)
     ap.add_argument("--behavior-weight", type=float, default=1.0, help="loss weight on the new-token positions (1 = plain cross entropy)")
     ap.add_argument("--insert-only", action="store_true", help="the separate motion model: at every assistant position the choice is only between the given next word piece and the behavior tokens, so the words are never learned, only where the tokens go")
+    ap.add_argument("--mask-partner-words", action="store_true", help="corpus v7: leave the partner's words, pauses and the markers out of the loss (cb_v7); default the whole dyadic stream is predicted, so the model also learns whether a token comes next (the lone space before it) against the partner's next word")
     ap.add_argument("--insert-mix", type=float, default=0.0, help="with --insert-only: add this weight times the plain cross entropy over all assistant positions, so the inserter also learns the words (round 2 of the 2026-10-19 loop)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
@@ -156,8 +178,8 @@ def main():
 
     train = load(a.corpus / "train.jsonl", a.min_words); rng.shuffle(train)
     val = load(a.corpus / "val.jsonl", a.min_words); rng.shuffle(val)
-    val_enc = [e for e in (encode(tok, x, random.Random(1), 0.0, a.max_len, a.insert_only) for x in val[:a.eval_n]) if e]
-    enc = [e for e in (encode(tok, x, rng, a.cond_dropout, a.max_len, a.insert_only) for x in train) if e]
+    val_enc = [e for e in (encode(tok, x, random.Random(1), 0.0, a.max_len, a.insert_only, a.mask_partner_words) for x in val[:a.eval_n]) if e]
+    enc = [e for e in (encode(tok, x, rng, a.cond_dropout, a.max_len, a.insert_only, a.mask_partner_words) for x in train) if e]
     say(event="data", train=len(train), train_encoded=len(enc), dropped_too_long=len(train) - len(enc), val_eval=len(val_enc),
         mean_tokens=round(sum(len(x) for x, _ in enc) / len(enc), 1))
     steps_total = a.max_steps or a.epochs * math.ceil(len(enc) / (a.batch * a.grad_accum))

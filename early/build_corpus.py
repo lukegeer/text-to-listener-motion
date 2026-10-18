@@ -181,6 +181,7 @@ def main():
     ap.add_argument("--history", type=int, default=2, help="earlier runs added before the partner's previous run")
     ap.add_argument("--no-history-tokens", action="store_true", help="render the speaker's earlier runs in the history as plain text, no behavior tokens")
     ap.add_argument("--emotion", type=Path, help="corpus v6: seamless_movement dir; adds the speaker's current emotion over the turn (face model valence, arousal, dominant category) to the system prompt when the recording has the files")
+    ap.add_argument("--dyadic", action="store_true", help="corpus v7, the listener: the assistant message starts with <PARTNER>, the partner's previous run as given words with pause tokens and the speaker's own behavior tokens that start while listening, then <SELF> and the own turn as before; the trainer masks the partner words out of the loss")
     ap.add_argument("--val-share", type=float, default=0.1, help="share of train people moved to val")
     ap.add_argument("--text-only-share", type=float, default=0.25, help="share of train examples flagged text_only")
     ap.add_argument("--lat-split", type=float, default=0.3, help="s; latency above this is <LAT_LONG> (0 = corpus median)")
@@ -205,6 +206,8 @@ def main():
         TOKENS = {k: v for k, v in TOKENS.items() if k.startswith(("<LAT_", "<PAUSE_"))}
         TOKENS.update({f"<{c}>": (names[c].lower().replace("_", " ") + f" movement {c}") if names[c] else f"movement {c}" for c in sorted(names)})
         TOKENS["<END_B>"] = "movement ends"
+    if a.dyadic:
+        TOKENS["<PARTNER>"] = "the partner speaks"; TOKENS["<SELF>"] = "own turn"
     t0 = time.time()
     for sub in ("figures", "tables"):
         (a.out / sub).mkdir(parents=True, exist_ok=True)
@@ -257,11 +260,15 @@ def main():
                 latencies.append(lat)
             s, e = ws[0]["start"], ws[-1]["end"]
             emo = emotion_line(emo_rec, s, e) if emo_rec else ""
+            pws = runs[i - 1][1] if (a.dyadic and i and runs[i - 1][0] == 1) else []
+            if pws:
+                emo = emotion_line(emo_rec, pws[0]["start"], e) if emo_rec else ""
             pending.append({"file_id": f, "participant": participant(f), "has_partner": int(has_partner), "turn": i, "emotion": emo,
                             "runs": runs, "all_events": ev, "events": [x for x in ev if s - a.event_lead <= x["start"] <= e],
+                            "partner_ws": pws, "listen_events": [x for x in ev if pws and pws[0]["start"] <= x["start"] < s - a.event_lead],
                             "feeling": "; ".join(x["annotation"] for x in feel if x["start_ts"] < e and x["end_ts"] + 1 > s),
                             "lat": lat, "start_s": round(s, 3), "end_s": round(e, 3)})
-            stats["events_placed"] += len(pending[-1]["events"])
+            stats["events_placed"] += len(pending[-1]["events"]); stats["events_listening"] += len(pending[-1]["listen_events"])
         stats["events_total"] += len(ev)
     lat_median = float(np.median(latencies)) if latencies else 0.0
     if a.lat_split > 0:
@@ -275,11 +282,17 @@ def main():
         ws = runs[i][1]
         lat_tok = None if t["lat"] is None else ("<LAT_LONG>" if t["lat"] > lat_median else "<LAT_SHORT>")
         body, n_tok, fams = render(ws, t["events"], lat_tok, a.pause_short, a.pause_long)
+        n_listen = 0
+        if t["partner_ws"]:
+            pbody, n_listen, pfams = render(t["partner_ws"], t["listen_events"], None, a.pause_short, a.pause_long)
+            body = "<PARTNER> " + pbody + " <SELF> " + body; fams = fams | pfams
         assistant = (f"feeling: {t['feeling']}\n" if t["feeling"] else "") + body
         sp = split[t["participant"]]
         text_only = int(sp == "train" and rng.random() < a.text_only_share)
         msgs = [{"role": "system", "content": (persona(dials[t["participant"]], cuts) if t["participant"] in dials else PERSONA_HEAD) + t["emotion"]}]
         hist = runs[max(0, i - 1 - a.history):i]  # earlier runs incl. the partner's previous one
+        if t["partner_ws"]:
+            hist = runs[max(0, i - 1 - a.history):i - 1]  # the partner's previous run is in the assistant stream
         if not hist or hist[-1][0] != 1:
             hist.append((1, []))  # no partner run before this turn: empty user message
         for who, hw in hist:
@@ -297,6 +310,7 @@ def main():
         ex = {"messages": msgs, "file_id": t["file_id"], "participant": t["participant"], "split": sp, "turn": i,
               "has_partner": t["has_partner"], "has_feeling": int(bool(t["feeling"])), "has_emotion": int(bool(t["emotion"])), "text_only": text_only,
               "start_s": t["start_s"], "end_s": t["end_s"], "n_words": len(ws), "n_behavior_tokens": n_tok,
+              "n_partner_words": len(t["partner_ws"]), "n_listen_tokens": n_listen,
               "latency_s": None if t["lat"] is None else round(t["lat"], 3), "families": sorted(fams)}
         files[sp].write(json.dumps(ex) + "\n")
         stats[f"examples_{sp}"] += 1; stats["examples"] += 1
@@ -331,7 +345,7 @@ def main():
            "share_with_feeling": round(stats["with_feeling"] / n, 4), "examples_with_feeling": stats["with_feeling"], "share_with_emotion": round(stats["with_emotion"] / n, 4),
            "share_with_family": {k: round(fam_counts[k] / n, 4) for k in FAMILY},
            "share_with_any_family": round(sum(1 for x in n_tok_ex if x) / n, 4),
-           "events_total": stats["events_total"], "events_placed": stats["events_placed"],
+           "events_total": stats["events_total"], "events_placed": stats["events_placed"], "events_listening": stats["events_listening"],
            "share_events_placed": round(stats["events_placed"] / max(1, stats["events_total"]), 4),
            "share_with_latency_token": round(stats["with_latency_token"] / n, 4), "latency_median_s": round(lat_median, 3),
            "share_short_turns_under_3_words": round(stats["short_turns_under_3_words"] / n, 4),
