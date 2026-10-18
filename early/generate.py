@@ -125,14 +125,23 @@ class ListenText:
     """Logits mask for the listener pass on corpus v7, in the grammar the model was trained on: the partner's pieces
     (texts, without the lone-space pieces) are forced in order; a token is announced by the lone space piece, so after a
     word the choice is the next word piece or a space, after a space only an own token or the next given special
-    (pause, <SELF>) is allowed; EOS once <SELF> is spent. At most max_run own tokens per gap, never the same one twice."""
+    (pause, <SELF>) is allowed; EOS once <SELF> is spent. At most max_run own tokens per gap, never the same one twice.
+    The act-or-not choice after a word compares the space against every word piece together (log-sum-exp over the
+    non-special vocabulary), not against the one word the partner really said next, whose probability is always small;
+    the space's probability is scaled by act_share, the training share of spaces in partner spans that precede an own
+    token rather than a given pause, since no pause is coming where the forced next piece is a word. At a space forced by a
+    given special (pause, <SELF>) the choice is all own tokens together (scaled the same way) against all given specials
+    together, so the one knob act_share governs every insertion path and is chosen on the validation people."""
 
-    def __init__(self, texts, token_ids, given_ids, space, eos, prompt_len, max_run=2):
+    def __init__(self, texts, token_ids, given_ids, space, eos, prompt_len, max_run=2, act_share=1.0):
         self.texts, self.token_ids, self.given, self.space, self.eos, self.prompt_len, self.max_run = texts, list(token_ids), set(given_ids), space, eos, prompt_len, max_run
-        self.tok_set = set(token_ids)
+        self.tok_set = set(token_ids); self.log_act = float(np.log(act_share))
+        self.special = torch.tensor(sorted(self.tok_set | self.given | {space, eos}))
 
     def __call__(self, input_ids, scores):
         mask = torch.full_like(scores, float("-inf"))
+        words = scores.clone(); words[:, self.special.to(scores.device)] = float("-inf"); log_words = torch.logsumexp(words, -1)
+        log_given = torch.logsumexp(scores[:, sorted(self.given)], -1)
         for i in range(scores.shape[0]):
             gen = input_ids[i, self.prompt_len:].tolist()
             k = sum(g not in self.tok_set and g != self.space for g in gen)  # forced pieces consumed
@@ -144,18 +153,20 @@ class ListenText:
             if gen and gen[-1] == self.eos:
                 mask[i, self.eos] = 0
             elif gen and gen[-1] == self.space:
-                if run < self.max_run:
-                    mask[i, [t for t in self.token_ids if t not in used]] = 0
-                if nxt in self.given:
-                    mask[i, nxt] = 0
+                allowed = [t for t in self.token_ids if t not in used] if run < self.max_run else []
+                if nxt in self.given:  # a token before the given special, or the special: all tokens against all specials
+                    mask[i, allowed] = self.log_act
+                    mask[i, nxt] = log_given[i] - scores[i, nxt]
+                else:
+                    mask[i, allowed] = 0
             elif nxt is None:
                 mask[i, self.eos] = 0
             elif nxt in self.given:
                 mask[i, self.space] = 0
             else:
-                mask[i, nxt] = 0
+                mask[i, nxt] = log_words[i] - scores[i, nxt]  # the word option carries the whole non-special mass
                 if run < self.max_run:
-                    mask[i, self.space] = 0
+                    mask[i, self.space] = self.log_act
         return scores + mask
 
 
@@ -171,7 +182,7 @@ class TokenBias:
 
 
 @torch.no_grad()
-def generate(model, tok, msg_lists, a, fixed=None, token_ids=None, suppress=None, bias=None, prefill="", given_ids=None):
+def generate(model, tok, msg_lists, a, fixed=None, token_ids=None, suppress=None, bias=None, prefill="", given_ids=None, act_share=1.0):
     """Batched generation; returns one decoded string per message list, in order. prefill is text the
     assistant turn starts with (the forced feeling line); it is part of the returned string."""
     tok.padding_side = "left"
@@ -187,7 +198,7 @@ def generate(model, tok, msg_lists, a, fixed=None, token_ids=None, suppress=None
             if given_ids is not None:  # the listener pass (ListenText): forced pieces without the lone spaces, which the grammar supplies
                 space = tok(" <SELF>", add_special_tokens=False).input_ids[0]
                 texts = [[t for t in tok(" " + fixed[i], add_special_tokens=False).input_ids if t != space] for i in idx]
-                kw["logits_processor"] = [ListenText(texts, token_ids, given_ids, space, tok.eos_token_id, enc.input_ids.shape[1])]
+                kw["logits_processor"] = [ListenText(texts, token_ids, given_ids, space, tok.eos_token_id, enc.input_ids.shape[1], act_share=act_share)]
             else:
                 texts = [tok(" " + fixed[i], add_special_tokens=False).input_ids for i in idx]
                 kw["logits_processor"] = [FixedText(texts, token_ids, tok.eos_token_id, enc.input_ids.shape[1], lat_ids=[t for t in token_ids if tok.convert_ids_to_tokens(t).startswith("<LAT_")])]
@@ -222,6 +233,7 @@ def main():
     ap.add_argument("--feeling", help="force the assistant turn to start with 'feeling: The participant was <this>' in the v0 and no-persona modes (the emotion test); 'none' is the unforced control under the same file naming")
     ap.add_argument("--text-model", help="two-stage: a separate base model writes the words (stage 1) instead of the adapter's base with the adapter off; its output file is two-stage-<short name>.jsonl")
     ap.add_argument("--text-style", default="plain", choices=["plain", "casual", "examples"], help="two-stage stage 1 prompt: plain (spoken words, one to three short sentences) or casual (transcript-like, fillers, fragments, short turns allowed), round 3 of the 2026-10-19 loop")
+    ap.add_argument("--act-share", type=float, default=0.0, help="listen-real: override the training act share (the scale on the space probability at word positions); 0 = the share computed from train.jsonl. The output file is listen-real-a<value>.jsonl")
     ap.add_argument("--insert-temp", type=float, default=1.0, help="two-stage insertion pass temperature (the words were sampled at 0.7)")
     ap.add_argument("--insert-top-p", type=float, default=1.0, help="two-stage insertion pass top-p")
     ap.add_argument("--batch", type=int, default=16)
@@ -316,7 +328,13 @@ def main():
                 fixed = [re.sub(r"\s+", " ", own_re.sub("", m.group(1))).strip() + " <SELF>" if m else "mm-hm <SELF>" for m in spans]
                 listen_ids = [i for i in new_ids if tok_ad.convert_ids_to_tokens(i).startswith(("<C", "<H", "<END_B"))]
                 given_ids = [i for i in new_ids if tok_ad.convert_ids_to_tokens(i).startswith(("<PAUSE_", "<SELF>"))]
-                texts = generate(model, tok_ad, msg_lists, a, fixed=fixed, token_ids=listen_ids, bias=bias, prefill="<PARTNER>", given_ids=given_ids)
+                n_own = n_pause = 0  # training share of announced specials in partner spans that are own tokens, not pauses
+                for l in open(a.corpus / "train.jsonl"):
+                    m = PARTNER_RE.search(json.loads(l)["messages"][-1]["content"])
+                    if m:
+                        ts = re.findall(r"<[A-Z_][A-Z_0-9]*>", m.group(1)); n_pause += sum(t.startswith("<PAUSE_") for t in ts); n_own += sum(not t.startswith("<PAUSE_") for t in ts)
+                act_share = a.act_share or n_own / max(1, n_own + n_pause); print(f"listen-real: act share {act_share:.3f} ({n_own} own tokens, {n_pause} pauses in train spans)", flush=True)
+                texts = generate(model, tok_ad, msg_lists, a, fixed=fixed, token_ids=listen_ids, bias=bias, prefill="<PARTNER>", given_ids=given_ids, act_share=act_share)
             elif mode == "two-stage":
                 style = (" Reply with the spoken words only, one to three short sentences as in casual conversation. No stage directions, no asterisks, no descriptions of actions or tone." if a.text_style == "plain" else
                          " Reply the way this exact person talks in a real recorded conversation, as a transcript: casual, with fillers like 'I mean', 'you know', 'like', 'yeah', fragments and restarts are fine, often very short (a single 'Yeah.' or 'Mm-hmm.' is a normal reply, and most replies are under fifteen words). Spoken words only. No stage directions, no asterisks, no descriptions of actions or tone.")
@@ -346,6 +364,8 @@ def main():
         name = f"{mode}_sweep_{a.dial_sweep}" if a.dial_sweep else mode
         if mode == "two-stage" and a.text_model:
             name += "-" + a.text_model.split("/")[-1].lower().replace("qwen3.5-", "")
+        if mode == "listen-real" and a.act_share:
+            name += f"-a{a.act_share:g}"
         if mode == "two-stage" and a.text_style != "plain":
             name += "-" + a.text_style
         if a.feeling:
