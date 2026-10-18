@@ -32,6 +32,13 @@ def load(path, min_words):
     return [e for e in map(json.loads, open(path)) if e["n_words"] >= min_words]
 
 
+def glue(text):
+    """Assistant text in the pieces the inserter sees at decode: no space before a token (the corpus writes "boss? <END_B>",
+    which tokenizes to "?", " ", "<END_B>", a lone space piece that never occurs in token-free text, so a model trained
+    on it learns that tokens follow lone spaces and never inserts into plain words), a leading space before a first word."""
+    return re.sub(r" ?(<[A-Z_][A-Z_0-9]*>)", r"\1", " " + text.strip())
+
+
 def encode(tok, ex, rng, cond_dropout, max_len):
     msgs = [dict(m) for m in ex["messages"]]
     if rng.random() < cond_dropout:
@@ -42,7 +49,7 @@ def encode(tok, ex, rng, cond_dropout, max_len):
                 m["content"] = TOKEN_RE.sub("", m["content"]).strip()
     prefix = tok.apply_chat_template(msgs[:-1], tokenize=False, add_generation_prompt=True, enable_thinking=False)
     p = tok(prefix, add_special_tokens=False).input_ids
-    t = tok(msgs[-1]["content"] + tok.eos_token + "\n", add_special_tokens=False).input_ids
+    t = tok(glue(msgs[-1]["content"]) + tok.eos_token + "\n", add_special_tokens=False).input_ids
     if len(p) + len(t) > max_len:
         return None
     return p + t, [-100] * len(p) + t

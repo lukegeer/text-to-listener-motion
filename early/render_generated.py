@@ -76,7 +76,7 @@ class Clips:
 
 def timeline(text, tokens, word_s, pause_s):
     """[(kind, value, t_start, t_end)] for words, pauses, body and head movements, in seconds."""
-    rx = re.compile("|".join(re.escape(t) for t in tokens) + r"|\S+")
+    rx = re.compile("|".join(re.escape(t) for t in tokens) + r"|[^\s<]+")
     items = rx.findall(text); t = 0.0; out = []; open_moves = []
     for it in items:
         if it in tokens:

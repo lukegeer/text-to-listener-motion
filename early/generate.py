@@ -137,6 +137,7 @@ def generate(model, tok, msg_lists, a, fixed=None, token_ids=None, suppress=None
         enc = tok([prompts[i] for i in idx], return_tensors="pt", padding=True, add_special_tokens=False).to(model.device)
         kw = dict(do_sample=True, temperature=0.7, top_p=0.9, max_new_tokens=a.max_new_tokens, pad_token_id=tok.pad_token_id)
         if fixed is not None:
+            kw.update(temperature=a.insert_temp, top_p=a.insert_top_p)  # the insertion pass: nucleus sampling at 0.9 drops every token once the word piece alone passes 0.9
             texts = [tok(" " + fixed[i], add_special_tokens=False).input_ids for i in idx]
             kw["logits_processor"] = [FixedText(texts, token_ids, tok.eos_token_id, enc.input_ids.shape[1], lat_ids=[t for t in token_ids if tok.convert_ids_to_tokens(t).startswith("<LAT_")])]
             kw["max_new_tokens"] = max(len(t) for t in texts) + a.max_new_tokens
@@ -168,6 +169,8 @@ def main():
     ap.add_argument("--token-bias", type=float, default=0.0, help="logit bias on the five family tokens in the v0 and no-persona modes")
     ap.add_argument("--feeling", help="force the assistant turn to start with 'feeling: The participant was <this>' in the v0 and no-persona modes (the emotion test); 'none' is the unforced control under the same file naming")
     ap.add_argument("--text-model", help="two-stage: a separate base model writes the words (stage 1) instead of the adapter's base with the adapter off; its output file is two-stage-<short name>.jsonl")
+    ap.add_argument("--insert-temp", type=float, default=1.0, help="two-stage insertion pass temperature (the words were sampled at 0.7)")
+    ap.add_argument("--insert-top-p", type=float, default=1.0, help="two-stage insertion pass top-p")
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--max-new-tokens", type=int, default=120)
     ap.add_argument("--seed", type=int, default=0)
