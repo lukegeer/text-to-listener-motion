@@ -151,6 +151,7 @@ def main():
     ap.add_argument("--joints", type=Path, default=D / "seamless_joints"); ap.add_argument("--poses", type=Path, default=D / "seamless_pose")
     ap.add_argument("--mode", default="v0", help="which generate.py file under --gen to play (v0 joint, two-stage-9b separated)")
     ap.add_argument("--ids", nargs="+", required=True); ap.add_argument("--word-s", type=float, default=0.3); ap.add_argument("--pause-s", type=float, default=0.4)
+    ap.add_argument("--split", default="test", help="corpus split the generated turns came from")
     ap.add_argument("--span", choices=["all", "listen"], default="all", help="listen: the partner span of a corpus v7 turn, the listener's own skeleton while the partner talks")
     ap.add_argument("--fps", type=int, default=15); ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path, required=True)
@@ -159,7 +160,7 @@ def main():
     tokens = json.load(open(a.gen / "tokens.json"))
     names = {k: re.sub(r" movement [CH]\d+", "", v) for k, v in tokens.items()}
     gen = {r["id"]: r for r in map(json.loads, open(a.gen / f"{a.mode}.jsonl"))}
-    test = {f"{e['file_id']}:{e['turn']}": e for e in map(json.loads, open(a.corpus / "test.jsonl"))}
+    test = {f"{e['file_id']}:{e['turn']}": e for e in map(json.loads, open(a.corpus / f"{a.split}.jsonl"))}
     body = Clips(a.body, a.body.parent / "units.csv", a.joints); head = Clips(a.head, None, a.joints)
     tokrx = re.compile("|".join(re.escape(t) for t in tokens))
     res = {}

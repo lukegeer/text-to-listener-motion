@@ -35,7 +35,7 @@ run.json, tables/token_counts.csv, figures/tokens_per_100_words.png/pdf.
     uv run analyses/build_corpus.py --out ../docs/reports/<date>-corpus-v1/
     uv run analyses/build_corpus.py --smoke --corpus-dir <scratch>/corpus --out <scratch>/report
 """
-import argparse, collections, csv, json, random, subprocess, sys, time
+import argparse, re, collections, csv, json, random, subprocess, sys, time
 from pathlib import Path
 
 import numpy as np
@@ -181,6 +181,8 @@ def main():
     ap.add_argument("--history", type=int, default=2, help="earlier runs added before the partner's previous run")
     ap.add_argument("--no-history-tokens", action="store_true", help="render the speaker's earlier runs in the history as plain text, no behavior tokens")
     ap.add_argument("--emotion", type=Path, help="corpus v6: seamless_movement dir; adds the speaker's current emotion over the turn (face model valence, arousal, dominant category) to the system prompt when the recording has the files")
+    ap.add_argument("--ticks", type=float, default=0.0, help="with --dyadic: a given <T> token before the partner word at which each --ticks seconds of the partner's run has elapsed (elapsed time the listener can see); 0 = none")
+    ap.add_argument("--attach-listen", action="store_true", help="with --dyadic (corpus v8): the speaker's own tokens inside the partner span are written with no space before them (word<C028> next), so the act-or-not decision is one step for the model; pauses keep their space")
     ap.add_argument("--dyadic", action="store_true", help="corpus v7, the listener: the assistant message starts with <PARTNER>, the partner's previous run as given words with pause tokens and the speaker's own behavior tokens that start while listening, then <SELF> and the own turn as before; the trainer masks the partner words out of the loss")
     ap.add_argument("--val-share", type=float, default=0.1, help="share of train people moved to val")
     ap.add_argument("--text-only-share", type=float, default=0.25, help="share of train examples flagged text_only")
@@ -208,6 +210,8 @@ def main():
         TOKENS["<END_B>"] = "movement ends"
     if a.dyadic:
         TOKENS["<PARTNER>"] = "the partner speaks"; TOKENS["<SELF>"] = "own turn"
+        if a.ticks:
+            TOKENS["<T>"] = f"{a.ticks:g} s of the partner's run elapsed"
     t0 = time.time()
     for sub in ("figures", "tables"):
         (a.out / sub).mkdir(parents=True, exist_ok=True)
@@ -285,7 +289,18 @@ def main():
         n_listen = 0
         if t["partner_ws"]:
             pbody, n_listen, pfams = render(t["partner_ws"], t["listen_events"], None, a.pause_short, a.pause_long)
-            body = "<PARTNER> " + pbody + " <SELF> " + body; fams = fams | pfams
+            if a.ticks:  # a <T> before the first partner word past each tick boundary
+                pieces = re.findall(r"<[A-Z_][A-Z_0-9]*>|[^\s<]+", pbody); out = []; wi = 0; ps0 = t["partner_ws"][0]["start"]; due = a.ticks
+                for pc in pieces:
+                    if not pc.startswith("<"):
+                        while wi < len(t["partner_ws"]) and t["partner_ws"][wi]["start"] - ps0 >= due:
+                            out.append("<T>"); due += a.ticks
+                        wi += 1
+                    out.append(pc)
+                pbody = " ".join(out)
+            if a.attach_listen:
+                pbody = re.sub(r" (<[CH]\d+>|<END_B>)", r"\1", " " + pbody).lstrip()
+            body = ("<PARTNER>" if a.attach_listen and pbody.startswith("<") else "<PARTNER> ") + pbody + " <SELF> " + body; fams = fams | pfams
         assistant = (f"feeling: {t['feeling']}\n" if t["feeling"] else "") + body
         sp = split[t["participant"]]
         text_only = int(sp == "train" and rng.random() < a.text_only_share)

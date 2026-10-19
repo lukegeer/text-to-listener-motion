@@ -37,7 +37,7 @@ from train.train import PERSONA_SPLIT, batches, collate, encode  # noqa: E402
 FAMILY = ["<ILLUSTRATOR>", "<SELF_CONTACT>", "<HANDS_TOGETHER>", "<POSTURE>", "<HEAD>"]
 TOKEN_RE = __import__("re").compile(r"<[A-Z_][A-Z_0-9]*>")  # family tokens and codebook entries like <C048>
 PARTNER_RE = __import__("re").compile(r"<PARTNER>(.*?)<SELF>", __import__("re").S)
-MARKERS = {"<PARTNER>", "<SELF>"}
+MARKERS = {"<PARTNER>", "<SELF>", "<T>"}
 
 
 def own_tokens(text):
@@ -46,7 +46,7 @@ def own_tokens(text):
     m = PARTNER_RE.search(text)
     if not m:
         return [(t, False) for t in TOKEN_RE.findall(text)]
-    return [(t, True) for t in TOKEN_RE.findall(m.group(1)) if not t.startswith("<PAUSE_")] + [(t, False) for t in TOKEN_RE.findall(text[m.end():])]
+    return [(t, True) for t in TOKEN_RE.findall(m.group(1)) if not t.startswith("<PAUSE_") and t != "<T>"] + [(t, False) for t in TOKEN_RE.findall(text[m.end():])]
 
 
 def token_runs(examples):

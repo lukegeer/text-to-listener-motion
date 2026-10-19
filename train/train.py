@@ -43,6 +43,14 @@ def glue(text):
 PARTNER_RE = re.compile(r"<PARTNER>(.*?)<SELF>", re.S)
 
 
+def span_flags(text, ids, offsets):
+    """1 for every id inside the partner span (after <PARTNER>, up to and including <SELF>): the span loss applies there."""
+    m = PARTNER_RE.search(text)
+    if not m:
+        return [0] * len(ids)
+    return [1 if (s < m.end(0) and e > m.start(1)) else 0 for s, e in offsets]
+
+
 def listen_labels(text, ids, offsets):
     """Labels for the assistant text: the partner's words, their pause tokens and the <PARTNER> marker are given, not
     predicted (-100); the speaker's own behavior tokens inside the partner span, the <SELF> marker and the own turn are predicted."""
@@ -74,7 +82,7 @@ def encode(tok, ex, rng, cond_dropout, max_len, glue_tokens=False, mask_partner=
     t = enc.input_ids
     if len(p) + len(t) > max_len:
         return None
-    return p + t, [-100] * len(p) + (listen_labels(text, t, enc.offset_mapping) if mask_partner else list(t))
+    return p + t, [-100] * len(p) + (listen_labels(text, t, enc.offset_mapping) if mask_partner else list(t)), [0] * len(p) + span_flags(text, t, enc.offset_mapping)
 
 
 def batches(items, size):
@@ -82,12 +90,36 @@ def batches(items, size):
         yield items[i:i + size]
 
 
-def collate(enc, pad, device):
-    n = max(len(x) for x, _ in enc)
-    ids = torch.full((len(enc), n), pad); lab = torch.full((len(enc), n), -100); att = torch.zeros((len(enc), n), dtype=torch.long)
-    for i, (x, y) in enumerate(enc):
+def collate(enc, pad, device, with_span=False):
+    n = max(len(x[0]) for x in enc)
+    ids = torch.full((len(enc), n), pad); lab = torch.full((len(enc), n), -100); att = torch.zeros((len(enc), n), dtype=torch.long); sp = torch.zeros((len(enc), n), dtype=torch.bool)
+    for i, e in enumerate(enc):
+        x, y = e[0], e[1]
         ids[i, :len(x)] = torch.tensor(x); lab[i, :len(y)] = torch.tensor(y); att[i, :len(x)] = 1
+        if with_span and len(e) > 2 and e[2] is not None:
+            sp[i, :len(e[2])] = torch.tensor(e[2], dtype=torch.bool)
+    if with_span:
+        return ids.to(device), lab.to(device), att.to(device), sp.to(device)
     return ids.to(device), lab.to(device), att.to(device)
+
+
+def span_loss(logits, tgt, prev, sp, cls_of, spec_ids, space_id):
+    """The listener's objective inside the partner span. After a word or a special the classes are every word piece
+    together (log-sum-exp over the non-special vocabulary), the lone space (a given pause or <SELF> follows) and each
+    own token; after a space only the specials. Returns the summed cross entropy and the count."""
+    m = (tgt != -100) & sp
+    if not m.any():
+        return logits.new_zeros(()), 0
+    lg = logits[m]; t = tgt[m]; pv = prev[m]; tc = cls_of[t]
+    ok = ~((pv == space_id) & (tc == 0))  # a word piece right after a lone space (odd spacing in the transcript) has no class after a space: skipped
+    if not ok.any():
+        return logits.new_zeros(()), 0
+    lg, pv, tc = lg[ok], pv[ok], tc[ok]
+    words = lg.clone(); words[:, spec_ids] = -1e4; lw = torch.logsumexp(words, -1)  # finite masks, so a stray target never makes the loss infinite
+    cls = torch.cat([lw[:, None], lg[:, spec_ids]], 1)
+    cls[pv == space_id, 0] = -1e4
+    loss = torch.nn.functional.cross_entropy(cls, tc, reduction="sum")
+    return loss, int(ok.sum())
 
 
 @torch.no_grad()
@@ -138,6 +170,7 @@ def main():
     ap.add_argument("--cond-dropout", type=float, default=0.15)
     ap.add_argument("--behavior-weight", type=float, default=1.0, help="loss weight on the new-token positions (1 = plain cross entropy)")
     ap.add_argument("--insert-only", action="store_true", help="the separate motion model: at every assistant position the choice is only between the given next word piece and the behavior tokens, so the words are never learned, only where the tokens go")
+    ap.add_argument("--span-loss", action="store_true", help="corpus v7/v8: inside the partner span train the act-or-not choice directly (all word pieces as one class against the space and each own token; after a space the specials only), plain cross entropy on the own turn")
     ap.add_argument("--mask-partner-words", action="store_true", help="corpus v7: leave the partner's words, pauses and the markers out of the loss (cb_v7); default the whole dyadic stream is predicted, so the model also learns whether a token comes next (the lone space before it) against the partner's next word")
     ap.add_argument("--insert-mix", type=float, default=0.0, help="with --insert-only: add this weight times the plain cross entropy over all assistant positions, so the inserter also learns the words (round 2 of the 2026-10-19 loop)")
     ap.add_argument("--seed", type=int, default=0)
@@ -181,11 +214,15 @@ def main():
     val_enc = [e for e in (encode(tok, x, random.Random(1), 0.0, a.max_len, a.insert_only, a.mask_partner_words) for x in val[:a.eval_n]) if e]
     enc = [e for e in (encode(tok, x, rng, a.cond_dropout, a.max_len, a.insert_only, a.mask_partner_words) for x in train) if e]
     say(event="data", train=len(train), train_encoded=len(enc), dropped_too_long=len(train) - len(enc), val_eval=len(val_enc),
-        mean_tokens=round(sum(len(x) for x, _ in enc) / len(enc), 1))
+        mean_tokens=round(sum(len(e[0]) for e in enc) / len(enc), 1))
     steps_total = a.max_steps or a.epochs * math.ceil(len(enc) / (a.batch * a.grad_accum))
     opt = torch.optim.AdamW([{"params": lora_p, "lr": a.lr}, {"params": tok_p, "lr": a.lr_tokens}], weight_decay=0.0)
 
     new_ids_t = torch.tensor(new_ids, device=a.device)
+    space_id = tok(" <SELF>", add_special_tokens=False).input_ids[0] if "<SELF>" in tok.get_vocab() else -1
+    spec_ids = sorted(set(new_ids) | {space_id}) if space_id >= 0 else sorted(new_ids)
+    spec_ids_t = torch.tensor(spec_ids, device=a.device)
+    cls_of = torch.zeros(len(tok), dtype=torch.long, device=a.device); cls_of[spec_ids_t] = torch.arange(1, len(spec_ids) + 1, device=a.device)
     model.train(); step, micro, run_loss = 0, 0, []
     for p in lora_p:
         p.requires_grad_(False)  # stage 1
@@ -193,8 +230,14 @@ def main():
     for b in batches([x for ep in range(a.epochs) for x in (enc if ep == 0 else random.Random(a.seed + ep).sample(enc, len(enc)))], a.batch):
         if step >= steps_total:
             break
-        ids, lab, att = collate(b, tok.pad_token_id, a.device)
-        if a.insert_only:  # softmax restricted to {next word piece} + behavior tokens, the decode-time choice of the inserter
+        ids, lab, att, sp = collate(b, tok.pad_token_id, a.device, with_span=True)
+        if a.span_loss:
+            logits = model(input_ids=ids, attention_mask=att).logits[:, :-1].float(); tgt = lab[:, 1:]; spn = sp[:, 1:]; prev = ids[:, :-1]
+            plain = (tgt != -100) & ~spn
+            l_plain = torch.nn.functional.cross_entropy(logits[plain], tgt[plain], reduction="sum") if plain.any() else logits.new_zeros(())
+            l_span, n_span = span_loss(logits, tgt, prev, spn, cls_of, spec_ids_t, space_id)
+            loss = (l_plain + l_span) / max(1, int(plain.sum()) + n_span)
+        elif a.insert_only:  # softmax restricted to {next word piece} + behavior tokens, the decode-time choice of the inserter
             logits = model(input_ids=ids, attention_mask=att).logits[:, :-1].float(); tgt = lab[:, 1:]
             valid = tgt != -100; t = tgt.clamp(min=0); L = t.shape[1]
             is_word = valid & ~torch.isin(t, new_ids_t)  # word pieces and EOS
@@ -213,6 +256,8 @@ def main():
             ce = torch.nn.functional.cross_entropy(logits.reshape(-1, logits.shape[-1]), tgt.reshape(-1), ignore_index=-100, reduction="none")
             w = torch.where(torch.isin(tgt.reshape(-1), new_ids_t), a.behavior_weight, 1.0) * (tgt.reshape(-1) != -100)
             loss = (ce * w).sum() / w.sum().clamp(min=1)
+        if not torch.isfinite(loss):
+            skipped = globals().get("_skipped", 0) + 1; globals()["_skipped"] = skipped; say(event="skipped_batch", step=step, n=skipped); continue
         (loss / a.grad_accum).backward(); run_loss.append(float(loss.detach())); micro += 1
         if micro % a.grad_accum:
             continue

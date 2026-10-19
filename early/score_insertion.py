@@ -60,7 +60,7 @@ def main():
         if a.span == "all":
             return text
         m = PARTNER_RE.search(text)
-        return re.sub(r"<PAUSE_[A-Z]+>", "", m.group(1)) if m else None
+        return re.sub(r"<PAUSE_[A-Z]+>|<T>", "", m.group(1)) if m else None
     real = {r["id"]: r for r in map(json.loads, open(a.real)) if cut(r["text"]) is not None}
     R = {i: gaps(cut(r["text"]), rx, tokset) for i, r in real.items()}
     names = a.names or [g.parent.name for g in a.gen]
@@ -93,6 +93,16 @@ def main():
     e = dict(model="floor: real tokens in random gaps", **{k: round(float(np.mean([f[k] for f in fl])), 4) for k in fl[0]},
              tokens_per_100_words=round(100 * sum(real_counts.values()) / sum(n for _, n in R.values()), 2), distinct_tokens=len(real_counts), js_from_real=0.0)
     res["models"]["floor"] = e; rows.append(e); print(e)
+    # second floor, count blind: the same real tokens spread over random gaps of random turns (the floor above knows which turns move and how often)
+    fl = []; keys = list(R); gaps_per = [n + 1 for _, n in R.values()]; cum = np.cumsum(gaps_per)
+    for seed in range(a.floor_seeds):
+        rng = np.random.default_rng(100 + seed); G = {k: (collections.defaultdict(list), n) for k, (_, n) in R.items()}
+        for t in [t for g, _ in R.values() for ts in g.values() for t in ts]:
+            j = int(rng.integers(0, cum[-1])); ti = int(np.searchsorted(cum, j, side="right")); G[keys[ti]][0][j - (cum[ti - 1] if ti else 0)].append(t)
+        pairs = [(G[i][0], R[i][0]) for i in R]; fl.append(score(pairs, a.slack)); fl[-1].update({f"exact_gap_{k}": score(pairs, 0)[f"gap_{k}"] for k in ("precision", "recall")})
+    e = dict(model="floor, count blind: real tokens in random gaps of random turns", **{k: round(float(np.mean([f[k] for f in fl])), 4) for k in fl[0]},
+             tokens_per_100_words=e["tokens_per_100_words"], distinct_tokens=len(real_counts), js_from_real=0.0)
+    res["models"]["floor_count_blind"] = e; rows.append(e); print(e)
     with open(a.out / "tables" / "insertion.csv", "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=list(rows[0])); w.writeheader(); w.writerows(rows)
     res["seconds"] = round(time.time() - t0, 1)
@@ -102,10 +112,10 @@ def main():
     sty = Path(__file__).resolve().parents[1] / "lib" / "style.mplstyle"
     if sty.exists():
         plt.style.use(sty)
-    fig, ax = plt.subplots(figsize=(5.5, 2.8)); xs = np.arange(len(rows)); w = 0.2
+    fig, ax = plt.subplots(figsize=(max(5.5, 1.1 * len(rows)), 3.4)); xs = np.arange(len(rows)); w = 0.2
     for k, (key, lab) in enumerate((("gap_precision", "gap precision"), ("gap_recall", "gap recall"), ("token_precision", "token precision"), ("token_recall", "token recall"))):
         ax.bar(xs + (k - 1.5) * w, [r[key] for r in rows], w, label=lab)
-    ax.set_xticks(xs, [r["model"].replace("floor: ", "floor\n") for r in rows], fontsize=7); ax.set_ylabel(f"within {a.slack} word gap"); ax.legend(fontsize=7, frameon=False)
+    ax.set_xticks(xs, [r["model"].replace("floor: ", "floor\n").replace(", ", ",\n") for r in rows], fontsize=6, rotation=30, ha="right"); ax.set_ylabel(f"within {a.slack} word gap"); ax.legend(fontsize=7, frameon=False)
     fig.tight_layout()
     for ext in ("png", "pdf"):
         fig.savefig(a.out / "figures" / f"insertion.{ext}")
