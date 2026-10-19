@@ -14,7 +14,8 @@ cluster (codebook tables), the same person's when they have one, else anyone's, 
 time-stretched to fit but never played faster than real time (the turn stretches instead), pelvis-aligned to the person's still frame at the turn start; head units move only the head
 joints relative to the neck. Between movements the figure holds that still frame. Five-frame blends at joins.
 --span listen plays the partner span of a corpus v7 turn (generate.py --mode listen-real): the real panel is the
-listener's own skeleton while the partner's previous run is said, the model panel its listening tokens over those words.
+listener's own skeleton while the partner's previous run is said, the model panel its listening tokens over those words,
+played only from units recorded while that person was not speaking.
 Writes figures/<id>.mp4 (front view, both panels, captions) and figures/<id>.png (eight frames each) plus
 results.json with the timelines.
 
@@ -49,15 +50,25 @@ def stretch(J, n):
 
 
 class Clips:
-    def __init__(self, table, units_csv, joints):
+    def __init__(self, table, units_csv, joints, poses=None, listen_only=False):
+        """listen_only: keep only units recorded while the person said nothing (no own word within 0.5 s), so a
+        listening token is played with a listening movement and not a speaker's version of the same cluster
+       ."""
         self.joints = joints; self.by = collections.defaultdict(list)
         valid = {}
         if units_csv and units_csv.exists():
             valid = {i: float(r["valid_frac"]) for i, r in enumerate(csv.DictReader(open(units_csv)))}
+        own_words = {}
         for i, r in enumerate(csv.DictReader(open(table))):
             if r["unlabeled"] == "1" or valid.get(i, 1.0) < 0.95:
                 continue
-            self.by[int(r["cluster"])].append((r["file_id"], r["participant"], float(r["start_s"]), float(r["end_s"])))
+            f, s, e = r["file_id"], float(r["start_s"]), float(r["end_s"])
+            if listen_only:
+                if f not in own_words:
+                    own_words[f] = [(w["start"], w["end"]) for w in words(poses / f)]
+                if any(a < e + 0.5 and b > s - 0.5 for a, b in own_words[f]):
+                    continue
+            self.by[int(r["cluster"])].append((f, r["participant"], s, e))
         self._cache = {}
 
     def frames(self, f):
@@ -161,7 +172,8 @@ def main():
     names = {k: re.sub(r" movement [CH]\d+", "", v) for k, v in tokens.items()}
     gen = {r["id"]: r for r in map(json.loads, open(a.gen / f"{a.mode}.jsonl"))}
     test = {f"{e['file_id']}:{e['turn']}": e for e in map(json.loads, open(a.corpus / f"{a.split}.jsonl"))}
-    body = Clips(a.body, a.body.parent / "units.csv", a.joints); head = Clips(a.head, None, a.joints)
+    lo = a.span == "listen"
+    body = Clips(a.body, a.body.parent / "units.csv", a.joints, a.poses, lo); head = Clips(a.head, None, a.joints, a.poses, lo)
     tokrx = re.compile("|".join(re.escape(t) for t in tokens))
     res = {}
     for tid in a.ids:
