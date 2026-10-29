@@ -43,6 +43,7 @@ FAMILY = {"illustrator": ["GESTURE_UNSPECIFIED", "OPEN_PALMS", "HANDS_RAISE", "P
           "self_contact": ["FACE_TOUCH", "HEAD_HAIR_TOUCH", "NECK_TOUCH", "BODY_TOUCH"],
           "hands_together": ["HANDS_CLASPED", "HANDS_RUB_TAP"],
           "posture": ["ARMS_CROSSED", "HANDS_ON_HIPS", "HANDS_AT_REST", "LEAN_FORWARD", "LEAN_BACK", "LEAN_SIDE", "SLUMP_HUNCH", "STRAIGHTEN"]}
+CLASSES = {"nod": ["NOD"], "head_shake": ["HEAD_SHAKE"], "face_touch": ["FACE_TOUCH"], "hand_gesture": ["OPEN_PALMS", "HANDS_CLASPED"]}
 MIN_POS = 30  # categories with fewer positives in the train split are skipped
 
 
@@ -120,6 +121,7 @@ def main():
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--smoke", action="store_true", help="500 windows, 3 categories")
     ap.add_argument("--families", action="store_true", help="label at the family level (illustrator, self_contact, hands_together, posture, head) instead of the 39 categories")
+    ap.add_argument("--classes", action="store_true", help="the four hand-picked classes (plan 2026-10-29) plus other: every annotated window that is none of them")
     ap.add_argument("--head-rhythm", action="store_true", help="add the eight head-rhythm features (labeler v1 candidate 3)")
     ap.add_argument("--name", default="labeler_v0", help="model file stem under --models")
     a = ap.parse_args()
@@ -155,6 +157,11 @@ def main():
         Y = {f: np.array([bool(set(r["categories"].split("|")) & set(m)) for r in rows]) for f, m in fam_all.items()}
         cats = list(Y)
         STATE.add("posture")
+    if a.classes:
+        picked = {c for m in CLASSES.values() for c in m}
+        Y = {k: np.array([bool(set(r["categories"].split("|")) & set(m)) for r in rows]) for k, m in CLASSES.items()}
+        Y["other"] = np.array([r["kind"] == "annotated" and not (set(r["categories"].split("|")) & picked) for r in rows])
+        cats = list(Y)
     kind = np.array([r["kind"] for r in rows])
     split = np.array([r["split"] for r in rows])
     groups = np.array([r["participant"] for r in rows])
@@ -216,7 +223,7 @@ def main():
         print(c, d["test_people"], flush=True)
 
     a.models.mkdir(parents=True, exist_ok=True)
-    joblib.dump({"models": models, "feature_names": names, "state": sorted(STATE)}, a.models / (f"{a.name}_families.joblib" if a.families else f"{a.name}.joblib"))
+    joblib.dump({"models": models, "feature_names": names, "state": sorted(STATE)}, a.models / (f"{a.name}_families.joblib" if a.families else f"{a.name}_classes.joblib" if a.classes else f"{a.name}.joblib"))
 
     with open(a.out / "tables" / "per_category.csv", "w", newline="") as fh:
         w = csv.writer(fh)
