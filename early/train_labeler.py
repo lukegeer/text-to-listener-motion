@@ -94,10 +94,22 @@ def features(J):
 def head_rhythm(J):
     """Rhythm of head pitch and yaw over the window: 1 to 4 Hz band power (deg^2), its share of the
     total power, peaks plus valleys per second (prominence 2 deg), dominant frequency (Hz)."""
-    from scipy.signal import find_peaks
     head = J[:, 55] - J[:, 12]
     head = head / np.linalg.norm(head, axis=1, keepdims=True)
     series = {"pitch": np.degrees(np.arcsin(np.clip(-head[:, 1], -1, 1))), "yaw": np.degrees(np.arctan2(head[:, 0], head[:, 2]))}
+    return rhythm(series, "head")
+
+
+def tracker_rhythm(R):
+    """The same rhythm features on the face tracker's head rotation (3 axes, radians, 30 Hz); NaN when the
+    recording has no tracker file, which the gradient-boosted trees take as a missing value."""
+    if R is None:
+        return [float("nan")] * 12, [f"trk_{k}_{n}" for k in "xyz" for n in ("band_1_4hz", "band_frac", "peaks_per_s", "dom_hz")]
+    return rhythm({k: np.degrees(R[:, i]) for i, k in enumerate("xyz")}, "trk")
+
+
+def rhythm(series, prefix):
+    from scipy.signal import find_peaks
     f, names = [], []
     for k, s in series.items():
         s = s - s.mean()
@@ -109,7 +121,7 @@ def head_rhythm(J):
         dom = float(fr[above][np.argmax(P[above])]) if above.any() else 0.0
         peaks = len(find_peaks(s, prominence=2)[0]) + len(find_peaks(-s, prominence=2)[0])
         f += [float(band), float(band / max(P.sum(), 1e-9)), peaks * FPS / n, dom]
-        names += [f"head_{k}_band_1_4hz", f"head_{k}_band_frac", f"head_{k}_peaks_per_s", f"head_{k}_dom_hz"]
+        names += [f"{prefix}_{k}_band_1_4hz", f"{prefix}_{k}_band_frac", f"{prefix}_{k}_peaks_per_s", f"{prefix}_{k}_dom_hz"]
     return f, names
 
 
@@ -123,6 +135,7 @@ def main():
     ap.add_argument("--families", action="store_true", help="label at the family level (illustrator, self_contact, hands_together, posture, head) instead of the 39 categories")
     ap.add_argument("--classes", action="store_true", help="the four hand-picked classes (plan 2026-10-29) plus other: every annotated window that is none of them")
     ap.add_argument("--head-rhythm", action="store_true", help="add the eight head-rhythm features (labeler v1 candidate 3)")
+    ap.add_argument("--tracker", type=Path, default=None, help="seamless_movement dir: add the twelve rhythm features of the face tracker's head rotation (NaN where missing)")
     ap.add_argument("--name", default="labeler_v0", help="model file stem under --models")
     a = ap.parse_args()
     t0 = time.time()
@@ -145,6 +158,15 @@ def main():
         if a.head_rhythm:
             f2, n2 = head_rhythm(J)
             f, names = f + f2, names + n2
+        if a.tracker:
+            fp = a.tracker / "alignment_head_rotation" / f"{r['file_id']}.npy"
+            R = None
+            if fp.exists():
+                s0 = int(round(float(r["start_s"]) * FPS))
+                R = np.load(fp, mmap_mode="r")[s0:s0 + n]
+                R = np.asarray(R, dtype=np.float32) if len(R) >= 15 else None
+            f3, n3 = tracker_rhythm(R)
+            f, names = f + f3, names + n3
         X.append(f)
     X = np.array(X, dtype=np.float32)
     cats = sorted({c for r in rows for c in r["categories"].split("|") if c})
