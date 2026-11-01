@@ -34,10 +34,15 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from lib.seamless import D, FPS  # noqa: E402
-from train_labeler import REGION, TIPS, WRIST, SHOULDER, features, head_rhythm  # noqa: E402
+from train_labeler import REGION, TIPS, WRIST, SHOULDER, features, head_rhythm, tracker_rhythm, tracker_window  # noqa: E402
 
 CONTACT_REGIONS = ("face", "head", "neck", "body")
 HAND_FAMILIES = ("illustrator", "self_contact", "hands_together")
+KIND = {"face_touch": "self_contact", "hand_gesture": "illustrator"}  # the five hand-picked classes (labeler v2) reuse the family logic for side, size and target
+
+
+def hand(fam):
+    return KIND.get(fam, fam) in HAND_FAMILIES
 THRESHOLD = {}  # family -> probability, filled from --thresholds in main
 REPORTS = Path(__file__).resolve().parents[2] / "docs" / "reports"
 WIN, HOP = 3, 1  # s
@@ -57,7 +62,7 @@ def contact(j):
     return out
 
 
-def label_recording(J, valid, models, a):
+def label_recording(J, valid, models, a, file_id=""):
     """Events for one recording: list of dicts without the size bin."""
     n = len(J)
     starts = list(range(0, n // FPS - WIN + 1, HOP))
@@ -69,6 +74,9 @@ def label_recording(J, valid, models, a):
         f, names = features(J[sl].astype(np.float32))
         f2, n2 = head_rhythm(J[sl].astype(np.float32))
         f = dict(zip(names + n2, f + f2))
+        if a.tracker:
+            f3, n3 = tracker_rhythm(tracker_window({"file_id": file_id, "start_s": st, "n_frames": WIN * FPS}, a.tracker))
+            f.update(zip(n3, f3))
         quiet = (max(f["left_wrist_speed_mean"], f["right_wrist_speed_mean"]) < a.speed and f["lean_change_mean"] < a.lean
                  and min(f[f"{h}_tip_to_{r}_min"] for h in TIPS for r in CONTACT_REGIONS) * 100 > a.contact)
         X.append([f[k] for k in a.feature_names]); keep.append(st); masked.append(quiet)
@@ -96,14 +104,14 @@ def label_recording(J, valid, models, a):
             s, e = keep[i], keep[k] + WIN
             j = J[s * FPS:e * FPS].astype(np.float32)
             side, target = "", ""
-            if fam == "self_contact":
+            if KIND.get(fam, fam) == "self_contact":
                 c = contact(j)
                 best_h = min(c, key=lambda h: c[h][1])
                 if c[best_h][1] < a.contact:
                     target = c[best_h][0]
                 near = [h for h in c if c[h][1] <= c[best_h][1] + 3]
                 side = "both" if len(near) == 2 else near[0]
-            elif fam in HAND_FAMILIES:
+            elif hand(fam):
                 disp = {h: float(np.linalg.norm(np.ptp(j[:, WRIST[h]], axis=0))) for h in WRIST}
                 lo, hi = min(disp, key=disp.get), max(disp, key=disp.get)
                 side = "both" if disp[hi] == 0 or disp[lo] / disp[hi] >= 0.5 else hi
@@ -124,6 +132,7 @@ def main():
     ap.add_argument("--thresholds", type=Path, default=REPORTS / "2026-10-13-labeler-v1" / "headrhythm_families" / "tables" / "per_category.csv",
                     help="family per_category.csv of the labeler report; the test_people threshold per family is used")
     ap.add_argument("--events-dir", type=Path, default=D / "seamless_events")
+    ap.add_argument("--tracker", type=Path, default=None, help="seamless_movement dir, for a model whose feature_names include the trk_* features (labeler v2)")
     ap.add_argument("--speed", type=float, default=0.05, help="mask: max mean wrist speed, m/s")
     ap.add_argument("--contact", type=float, default=12, help="mask / target: fingertip-to-body distance, cm")
     ap.add_argument("--lean", type=float, default=5, help="mask: max torso lean change, degrees")
@@ -147,7 +156,7 @@ def main():
     for ri, f in enumerate(recs):
         J = np.load(a.joints / f"{f}.npy")
         valid = np.load(a.poses / f / "is_valid.npy")
-        ev, st = label_recording(J, valid, models, a)
+        ev, st = label_recording(J, valid, models, a, f)
         for k, v in st.items():
             totals[k] += v
         minutes += len(J) / FPS / 60
@@ -155,7 +164,7 @@ def main():
             all_events.append({"file_id": f, "participant": participant(f), **e})
         print(f"{ri + 1}/{len(recs)} {f}: {len(ev)} events, {st}", flush=True)
 
-    sizes = np.array([e["size"] for e in all_events if e["family"] in HAND_FAMILIES and e["size"] != ""])
+    sizes = np.array([e["size"] for e in all_events if hand(e["family"]) and e["size"] != ""])
     cuts = [float(np.percentile(sizes, q)) for q in (100 / 3, 200 / 3)] if len(sizes) else [np.nan, np.nan]
     for e in all_events:
         e["size_bin"] = "" if e["size"] == "" else ("small", "medium", "large")[int(np.searchsorted(cuts, e["size"], side="right"))]
@@ -185,15 +194,15 @@ def main():
     rate_rec = {fam: [sum(e["family"] == fam for e in by_rec[f]) / (len(np.load(a.joints / f"{f}.npy", mmap_mode="r")) / FPS / 60) for f in recs]
                 for fam in THRESHOLD}
     rate_rec["all"] = [sum(r) for r in zip(*rate_rec.values())]
-    rate_rec["hand_families"] = [sum(r) for r in zip(*(rate_rec[f] for f in HAND_FAMILIES))]
+    rate_rec["hand_families"] = [sum(r) for r in zip(*(rate_rec[f] for f in THRESHOLD if hand(f)))]
     res = {"recordings": len(recs), "participants": len({participant(f) for f in recs}), "minutes": round(minutes, 1),
            "windows": dict(totals), "events": len(all_events), "events_per_family": dict(fam_count),
            "events_per_minute": round(len(all_events) / minutes, 3) if minutes else None,
-           "hand_events_per_minute": round(sum(fam_count[f] for f in HAND_FAMILIES) / minutes, 3) if minutes else None,
+           "hand_events_per_minute": round(sum(fam_count[f] for f in THRESHOLD if hand(f)) / minutes, 3) if minutes else None,
            "events_per_minute_per_recording": {k: {"median": round(float(np.median(v)), 2), "p10": round(float(np.percentile(v, 10)), 2),
                                                    "p90": round(float(np.percentile(v, 90)), 2)} for k, v in rate_rec.items()},
            "per_family": per_fam, "size_cut_points": [round(c, 3) for c in cuts], "size_bin_basis": "terciles over hand-family events",
-           "target_counts": dict(collections.Counter(e["target"] for e in all_events if e["family"] == "self_contact")),
+           "target_counts": dict(collections.Counter(e["target"] for e in all_events if KIND.get(e["family"], e["family"]) == "self_contact")),
            "mask": {"speed_m_s": a.speed, "contact_cm": a.contact, "lean_deg": a.lean}, "window_s": WIN, "hop_s": HOP,
            "seconds": round(time.time() - t0, 1)}
     (a.out / "results.json").write_text(json.dumps(res, indent=1))
