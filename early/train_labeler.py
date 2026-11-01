@@ -103,9 +103,18 @@ def head_rhythm(J):
 def tracker_rhythm(R):
     """The same rhythm features on the face tracker's head rotation (3 axes, radians, 30 Hz); NaN when the
     recording has no tracker file, which the gradient-boosted trees take as a missing value."""
+    names = [f"trk_{k}_{n}" for k in "xyz" for n in ("band_1_4hz", "band_frac", "peaks_per_s", "dom_hz", "swing_half_s", "speed_max", "n_peaks")]
     if R is None:
-        return [float("nan")] * 12, [f"trk_{k}_{n}" for k in "xyz" for n in ("band_1_4hz", "band_frac", "peaks_per_s", "dom_hz")]
-    return rhythm({k: np.degrees(R[:, i]) for i, k in enumerate("xyz")}, "trk")
+        return [float("nan")] * len(names), names
+    f = []
+    for i, k in enumerate("xyz"):
+        d = np.degrees(R[:, i])
+        f += rhythm({k: d}, "trk")[0]
+        w = int(FPS // 2)  # the nod's own time scale: the largest swing inside any half second, the fastest frame step, how many dips
+        win = np.lib.stride_tricks.sliding_window_view(d, w) if len(d) >= w else d[None]
+        from scipy.signal import find_peaks
+        f += [float((win.max(1) - win.min(1)).max()), float(np.abs(np.diff(d)).max() * FPS), float(len(find_peaks(d, prominence=2)[0]) + len(find_peaks(-d, prominence=2)[0]))]
+    return f, names
 
 
 def rhythm(series, prefix):
@@ -150,7 +159,7 @@ def main():
     if a.smoke:
         rows = rows[:500]
     F = np.load(a.windows / "frames.npy", mmap_mode="r")
-    X, names = [], None
+    X, names, has_trk = [], None, []
     for r in rows:
         o, n = int(r["frame_offset"]), int(r["n_frames"])
         J = np.asarray(F[o:o + n, 156:]).astype(np.float32).reshape(n, 70, 3)
@@ -167,8 +176,10 @@ def main():
                 R = np.asarray(R, dtype=np.float32) if len(R) >= 15 else None
             f3, n3 = tracker_rhythm(R)
             f, names = f + f3, names + n3
+            has_trk.append(R is not None)
         X.append(f)
     X = np.array(X, dtype=np.float32)
+    has_trk = np.array(has_trk) if has_trk else np.ones(len(rows), bool)
     cats = sorted({c for r in rows for c in r["categories"].split("|") if c})
     min_pos = 5 if a.smoke else MIN_POS
     if a.smoke:
@@ -238,6 +249,8 @@ def main():
         d = {"cv_by_participant": evaluate(y, p_cv, cv_mask),
              "cv_by_clip_same_people": evaluate(y, p_clip, ~np.isnan(p_clip)),
              "test_people": evaluate(y, p_te, ~np.isnan(p_te))}
+        if a.tracker:
+            d["test_people_tracker_only"] = evaluate(y, p_te, ~np.isnan(p_te) & has_trk)
         if c not in STATE:
             d["test_people_vs_masked_only"] = evaluate(y, p_te, ~np.isnan(p_te) & (y | (kind == "masked")))
             d["test_people_vs_annotated_only"] = evaluate(y, p_te, ~np.isnan(p_te) & (kind != "masked"))
