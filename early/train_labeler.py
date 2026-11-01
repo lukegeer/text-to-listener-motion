@@ -100,6 +100,19 @@ def head_rhythm(J):
     return rhythm(series, "head")
 
 
+def tracker_window(r, movement):
+    """The face tracker's head rotation over a window, or None when the recording has no tracker file or the tracker
+    did not run there (is_valid 0, the rotation written as zeros)."""
+    fp = movement / "alignment_head_rotation" / f"{r['file_id']}.npy"
+    if not fp.exists():
+        return None
+    s0, n = int(round(float(r["start_s"]) * FPS)), int(r["n_frames"])
+    R = np.asarray(np.load(fp, mmap_mode="r")[s0:s0 + n], dtype=np.float32)
+    iv = movement / "is_valid" / f"{r['file_id']}.npy"
+    valid = float(np.load(iv, mmap_mode="r")[s0:s0 + n].mean()) if iv.exists() else float(R.std(0).max() > 1e-6)
+    return R if len(R) >= 15 and valid > 0.5 else None
+
+
 def tracker_rhythm(R):
     """The same rhythm features on the face tracker's head rotation (3 axes, radians, 30 Hz); NaN when the
     recording has no tracker file, which the gradient-boosted trees take as a missing value."""
@@ -168,12 +181,7 @@ def main():
             f2, n2 = head_rhythm(J)
             f, names = f + f2, names + n2
         if a.tracker:
-            fp = a.tracker / "alignment_head_rotation" / f"{r['file_id']}.npy"
-            R = None
-            if fp.exists():
-                s0 = int(round(float(r["start_s"]) * FPS))
-                R = np.load(fp, mmap_mode="r")[s0:s0 + n]
-                R = np.asarray(R, dtype=np.float32) if len(R) >= 15 else None
+            R = tracker_window(r, a.tracker)
             f3, n3 = tracker_rhythm(R)
             f, names = f + f3, names + n3
             has_trk.append(R is not None)
@@ -216,7 +224,7 @@ def main():
         return {"ap": round(ap_, 3), "precision": round(float(pr[k]), 3), "recall": round(float(rc[k]), 3),
                 "threshold": round(float(th[k]), 3) if len(th) else None, "n_pos": int(y.sum()), "n_neg": int((~y).sum())}
 
-    per_cat, models = {}, {}
+    per_cat, models, preds = {}, {}, {}
     tr = (split == "train") & usable
     te = (split == "test") & usable
     for c in cats:
@@ -255,11 +263,17 @@ def main():
             d["test_people_vs_masked_only"] = evaluate(y, p_te, ~np.isnan(p_te) & (y | (kind == "masked")))
             d["test_people_vs_annotated_only"] = evaluate(y, p_te, ~np.isnan(p_te) & (kind != "masked"))
         per_cat[c] = d
+        preds[c] = p_te
         print(c, d["test_people"], flush=True)
 
     a.models.mkdir(parents=True, exist_ok=True)
     joblib.dump({"models": models, "feature_names": names, "state": sorted(STATE)}, a.models / (f"{a.name}_families.joblib" if a.families else f"{a.name}_classes.joblib" if a.classes else f"{a.name}.joblib"))
 
+    with open(a.out / "tables" / "test_predictions.csv", "w", newline="") as fh:  # held-out people: one row per window, the score of every class
+        w = csv.writer(fh); cs = list(preds)
+        w.writerow(["window_id", "kind", "has_tracker", "categories"] + cs)
+        for i in np.flatnonzero(te):
+            w.writerow([rows[i]["window_id"], kind[i], int(has_trk[i]), rows[i]["categories"]] + [round(float(preds[c][i]), 4) for c in cs])
     with open(a.out / "tables" / "per_category.csv", "w", newline="") as fh:
         w = csv.writer(fh)
         w.writerow(["category", "state", "setting", "ap", "precision", "recall", "threshold", "n_pos", "n_neg"])
