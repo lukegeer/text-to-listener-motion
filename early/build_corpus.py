@@ -146,7 +146,7 @@ def render(ws, events, lat_tok, pause_short, pause_long):
             toks.append(SIDE[e["side"]])
         if e["family"] in HAND and e["size_bin"] in SIZE:
             toks.append(SIZE[e["size_bin"]])
-        if e["family"] == "self_contact" and e["target"] in TARGET:
+        if e["family"] in ("self_contact", "face_touch") and e["target"] in TARGET:
             toks.append(TARGET[e["target"]])
         before[i] += toks
         if j > i:
@@ -189,11 +189,17 @@ def main():
     ap.add_argument("--lat-split", type=float, default=0.3, help="s; latency above this is <LAT_LONG> (0 = corpus median)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--classes", action="store_true", help="events from the five-class labeler (label_corpus.py --model labeler_v2*): nod, head_shake, face_touch, hand_gesture, other")
     ap.add_argument("--smoke", action="store_true", help="10 recordings only")
     a = ap.parse_args()
     codebook = collections.defaultdict(list)
+    global FAMILY, HAND, TOKENS
+    if a.classes:
+        FAMILY = {"nod": "<NOD>", "head_shake": "<HEAD_SHAKE>", "face_touch": "<FACE_TOUCH>", "hand_gesture": "<HAND_GESTURE>", "other": "<OTHER>"}
+        HAND = ("face_touch", "hand_gesture")
+        TOKENS = {k: v for k, v in TOKENS.items() if not k.startswith(("<ILLUSTRATOR>", "<SELF_CONTACT>", "<HANDS_TOGETHER>", "<POSTURE>", "<HEAD>"))}
+        TOKENS.update({"<NOD>": "nods", "<HEAD_SHAKE>": "shakes head", "<FACE_TOUCH>": "touches face", "<HAND_GESTURE>": "hand gesture", "<OTHER>": "other movement"})
     if a.codebook:
-        global FAMILY, HAND, TOKENS
         names = {}
         for table, pre in zip(a.codebook, "CH"):
             for r in csv.DictReader(open(table)):
