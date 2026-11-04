@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 
 PARTNER_RE = re.compile(r"<PARTNER>(.*?)<SELF>", re.S)
-KIND = lambda t: "body" if t.startswith("<C") else "head" if t.startswith("<H") else "pause" if t.startswith("<PAUSE") else "latency" if t.startswith("<LAT") else "end"
+KIND = lambda t: "body" if re.match(r"<C\d", t) else "head" if re.match(r"<H\d", t) else "pause" if t.startswith("<PAUSE") else "latency" if t.startswith("<LAT") else "end" if t == "<END_B>" else t  # codebook streams, or the named class itself
 
 
 def gaps(text, rx, tokset):
@@ -60,7 +60,7 @@ def main():
         if a.span == "all":
             return text
         m = PARTNER_RE.search(text)
-        return re.sub(r"<PAUSE_[A-Z]+>|<T>", "", m.group(1)) if m else None
+        return re.sub(r"<PAUSE_[A-Z]+>|<P_[A-Z]+>|<T>", "", m.group(1)) if m else None
     real = {r["id"]: r for r in map(json.loads, open(a.real)) if cut(r["text"]) is not None}
     R = {i: gaps(cut(r["text"]), rx, tokset) for i, r in real.items()}
     names = a.names or [g.parent.name for g in a.gen]
