@@ -44,14 +44,14 @@ def word_rows(wav, ws):
 
 
 def one(args):
-    fid, place, out, tmp = args
+    fid, place, out, tmp, poses = args
     dst = out / f"{fid}.csv"
     if dst.exists():
         return fid, "cached"
     wav = tmp / f"{fid}.wav"
     try:
         urllib.request.urlretrieve(f"{BASE}/{place}/audio/{fid}.wav", wav)
-        rows = word_rows(wav, words(D / "seamless_pose" / fid))
+        rows = word_rows(wav, words(poses / fid))
         with open(dst, "w", newline="") as fh:
             w = csv.DictWriter(fh, fieldnames=["start", "end", "f0_st", "db"]); w.writeheader(); w.writerows(rows)
         return fid, f"ok {len(rows)}"
@@ -81,7 +81,8 @@ def main():
         places.update(dict(zip(missing, ex.map(where, missing))))
     with open(a.out / "where.csv", "w", newline="") as fh:
         w = csv.writer(fh); w.writerow(["file_id", "place"]); w.writerows((f, places[f]) for f in fids)
-    jobs = [(f, places[f], a.out, Path(tempfile.mkdtemp())) for f in fids if places[f]]
+    tmp = Path(tempfile.mkdtemp())
+    jobs = [(f, places[f], a.out, tmp, a.poses) for f in fids if places[f]]
     with ThreadPoolExecutor(a.workers) as ex, open(a.out / "log.csv", "a", newline="") as fh:
         log = csv.writer(fh)
         for i, (fid, status) in enumerate(ex.map(one, jobs), 1):
