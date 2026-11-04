@@ -50,6 +50,7 @@ from lib.seamless import D  # noqa: E402
 PERSONA_SPLIT = " This person "
 DIALS = ["gesture_rate", "adaptor_share", "amplitude", "pre_answer_latency_s", "intra_turn_pauses_per_100w"]
 LEVELS = [5, 25, 50, 75, 95]
+GIVEN_PREFIX = ("<PAUSE_", "<SELF>", "<T>", "<P_")  # specials in the partner span that are given, never generated
 MODES = ["v0", "no-persona", "prompted", "two-stage", "insert-real", "listen-real", "listen-scan", "real"]
 PARTNER_RE = re.compile(r"<PARTNER>(.*?)<SELF>", re.S)
 FAMILY = ["<ILLUSTRATOR>", "<SELF_CONTACT>", "<HANDS_TOGETHER>", "<POSTURE>", "<HEAD>"]
@@ -298,6 +299,7 @@ def main():
     ap.add_argument("--feeling", help="force the assistant turn to start with 'feeling: The participant was <this>' in the v0 and no-persona modes (the emotion test); 'none' is the unforced control under the same file naming")
     ap.add_argument("--text-model", help="two-stage: a separate base model writes the words (stage 1) instead of the adapter's base with the adapter off; its output file is two-stage-<short name>.jsonl")
     ap.add_argument("--text-style", default="plain", choices=["plain", "casual", "examples"], help="two-stage stage 1 prompt: plain (spoken words, one to three short sentences) or casual (transcript-like, fillers, fragments, short turns allowed), round 3 of the 2026-10-19 loop")
+    ap.add_argument("--scan-tokens", nargs="*", default=[], help="listen-scan: the movement-start tokens to place (default: every <C..> and <H..> codebook token)")
     ap.add_argument("--act-share", type=float, default=0.0, help="listen-real: override the training act share (the scale on the space probability at word positions); 0 = the share computed from train.jsonl. The output file is listen-real-a<value>.jsonl")
     ap.add_argument("--act-threshold", type=float, default=None, help="listen-real on an attached corpus: act exactly where the act probability reaches this level (tuned on validation people), instead of sampling with --act-share; output listen-real-t<value>.jsonl")
     ap.add_argument("--min-gap", type=int, default=0, help="listen-real on an attached corpus: at least this many partner pieces between one act and the next (a movement has a duration); output suffix -g<value>")
@@ -390,20 +392,20 @@ def main():
                 fixed = [re.sub(r"^The (participant|speaker) (was|is) [^\n]*\n", "", f).strip() or "mm-hm" for f in fixed]
                 texts = generate(model, tok_ad, msg_lists, a, fixed=fixed, token_ids=new_ids, bias=bias)
             elif mode in ("listen-real", "listen-scan"):  # the listener alone: the partner's real words and pauses given, the adapter's own body and head tokens placed among them
-                own_re = token_re([t for t in tokens if not t.startswith("<PAUSE_") and t not in ("<PARTNER>", "<SELF>", "<T>")])
+                own_re = token_re([t for t in tokens if not t.startswith(GIVEN_PREFIX) and t != "<PARTNER>"])
                 spans = [PARTNER_RE.search(e["messages"][-1]["content"]) for e in turns]
                 fixed = [re.sub(r"\s+", " ", own_re.sub("", m.group(1))).strip() + " <SELF>" if m else "mm-hm <SELF>" for m in spans]
-                listen_ids = [i for i in new_ids if tok_ad.convert_ids_to_tokens(i).startswith(("<C", "<H", "<END_B"))]
-                given_ids = [i for i in new_ids if tok_ad.convert_ids_to_tokens(i).startswith(("<PAUSE_", "<SELF>", "<T>"))]
+                listen_ids = [i for i in new_ids if not tok_ad.convert_ids_to_tokens(i).startswith(GIVEN_PREFIX + ("<PARTNER>", "<LAT_"))]
+                given_ids = [i for i in new_ids if tok_ad.convert_ids_to_tokens(i).startswith(GIVEN_PREFIX)]
                 n_own = n_pause = 0  # training share of announced specials in partner spans that are own tokens, not pauses
                 for l in open(a.corpus / "train.jsonl"):
                     m = PARTNER_RE.search(json.loads(l)["messages"][-1]["content"])
                     if m:
-                        ts = re.findall(r"<[A-Z_][A-Z_0-9]*>", m.group(1)); n_pause += sum(t.startswith("<PAUSE_") for t in ts); n_own += sum(not t.startswith("<PAUSE_") and t != "<T>" for t in ts)
-                attached = any(re.search(r"\S(<[CH]\d+>|<END_B>)", e["messages"][-1]["content"]) for e in test)  # corpus v8 grammar
+                        ts = re.findall(r"<[A-Z_][A-Z_0-9]*>", m.group(1)); n_pause += sum(t.startswith("<PAUSE_") for t in ts); n_own += sum(not t.startswith(GIVEN_PREFIX) for t in ts)
+                attached = any(re.search(r"\S(" + "|".join(re.escape(tok_ad.convert_ids_to_tokens(i)) for i in listen_ids) + ")", e["messages"][-1]["content"]) for e in test)  # corpus v8 grammar
                 act_share = a.act_share or (1.0 if attached else n_own / max(1, n_own + n_pause)); print(f"listen-real: act share {act_share:.3f} ({n_own} own tokens, {n_pause} pauses in train spans), attached {attached}", flush=True)
                 if mode == "listen-scan":  # movement starts only: the end marker is not a decision to act
-                    scan_ids = [i for i in listen_ids if tok_ad.convert_ids_to_tokens(i).startswith(("<C", "<H"))]
+                    scan_ids = [i for i in listen_ids if tok_ad.convert_ids_to_tokens(i) in a.scan_tokens] if a.scan_tokens else [i for i in listen_ids if tok_ad.convert_ids_to_tokens(i).startswith(("<C", "<H"))]
                     texts = listen_scan(model, tok_ad, msg_lists, a, fixed, scan_ids, a.act_threshold if a.act_threshold is not None else 0.1)
                 else:
                     texts = generate(model, tok_ad, msg_lists, a, fixed=fixed, token_ids=listen_ids, bias=bias, prefill="<PARTNER>", given_ids=given_ids, act_share=act_share, attached=attached, act_threshold=a.act_threshold)

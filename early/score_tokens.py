@@ -46,7 +46,7 @@ def own_tokens(text):
     m = PARTNER_RE.search(text)
     if not m:
         return [(t, False) for t in TOKEN_RE.findall(text)]
-    return [(t, True) for t in TOKEN_RE.findall(m.group(1)) if not t.startswith("<PAUSE_") and t != "<T>"] + [(t, False) for t in TOKEN_RE.findall(text[m.end():])]
+    return [(t, True) for t in TOKEN_RE.findall(m.group(1)) if not t.startswith(("<PAUSE_", "<P_", "<T>"))] + [(t, False) for t in TOKEN_RE.findall(text[m.end():])]
 
 
 def token_runs(examples):

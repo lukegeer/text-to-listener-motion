@@ -51,6 +51,9 @@ def span_flags(text, ids, offsets):
     return [1 if (s < m.end(0) and e > m.start(1)) else 0 for s, e in offsets]
 
 
+GIVEN = ("<PAUSE_", "<P_", "<T>")  # specials in the partner span that are input, not predicted: pauses, prosody, ticks
+
+
 def listen_labels(text, ids, offsets):
     """Labels for the assistant text: the partner's words, their pause tokens and the <PARTNER> marker are given, not
     predicted (-100); the speaker's own behavior tokens inside the partner span, the <SELF> marker and the own turn are predicted."""
@@ -58,7 +61,7 @@ def listen_labels(text, ids, offsets):
     if not m:
         return list(ids)
     lo, hi = m.start(), m.end(1)
-    keep = [(x.start() + m.start(1), x.start() + m.start(1) + len(x.group().rstrip())) for x in TOKEN_RE.finditer(m.group(1)) if not x.group().startswith("<PAUSE_")]
+    keep = [(x.start() + m.start(1), x.start() + m.start(1) + len(x.group().rstrip())) for x in TOKEN_RE.finditer(m.group(1)) if not x.group().startswith(GIVEN)]
     lab = []
     for i, (s, e) in zip(ids, offsets):
         inside = s < hi and e > lo

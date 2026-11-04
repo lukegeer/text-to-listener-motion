@@ -130,6 +130,33 @@ def runs_of(own, partner, turn_gap):
     return runs
 
 
+def attach_prosody(ws, path, pause_short):
+    """Prosody tokens on phrase-end words (next gap >= pause_short or the last word) from extract_prosody.py's
+    per-word rows, thresholds per speaker: pitch fell or rose by a semitone from the word before, final pitch in
+    the speaker's lowest quarter, loudness in the top quarter. Skipped when the rows do not match the words."""
+    rows = list(csv.DictReader(open(path)))
+    if len(rows) != len(ws):
+        return 0
+    f0 = np.array([float(r["f0_st"]) if r["f0_st"] else np.nan for r in rows]); db = np.array([float(r["db"]) if r["db"] else np.nan for r in rows])
+    q_low, q_loud = np.nanpercentile(f0, 25), np.nanpercentile(db, 75)
+    n = 0
+    for i, w in enumerate(ws):
+        if i + 1 < len(ws) and ws[i + 1]["start"] - w["end"] < pause_short:
+            continue
+        toks = []
+        if i and not np.isnan(f0[i]) and not np.isnan(f0[i - 1]) and w["start"] - ws[i - 1]["end"] < pause_short:
+            if f0[i] - f0[i - 1] <= -1:
+                toks.append("<P_FALL>")
+            elif f0[i] - f0[i - 1] >= 1:
+                toks.append("<P_RISE>")
+        if f0[i] <= q_low:
+            toks.append("<P_LOW>")
+        if db[i] >= q_loud:
+            toks.append("<P_LOUD>")
+        w["pros"] = toks; n += len(toks)
+    return n
+
+
 def text(ws):
     return " ".join(w["word"] for w in ws)
 
@@ -160,7 +187,7 @@ def render(ws, events, lat_tok, pause_short, pause_long):
                 out.append("<PAUSE_LONG>")
             elif gap >= pause_short:
                 out.append("<PAUSE_SHORT>")
-        out += before[i]; out.append(w["word"]); out += after[i]
+        out += before[i]; out.append(w["word"]); out += w.get("pros", []); out += after[i]
         n_tok += len(before[i]) + len(after[i])
     return " ".join(out), n_tok, fams
 
@@ -189,6 +216,7 @@ def main():
     ap.add_argument("--lat-split", type=float, default=0.3, help="s; latency above this is <LAT_LONG> (0 = corpus median)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--prosody", type=Path, help="extract_prosody.py's folder: pitch and loudness tokens after the partner's phrase-end words (<P_FALL>, <P_RISE>, <P_LOW>, <P_LOUD>)")
     ap.add_argument("--classes", action="store_true", help="events from the five-class labeler (label_corpus.py --model labeler_v2*): nod, head_shake, face_touch, hand_gesture, other")
     ap.add_argument("--smoke", action="store_true", help="10 recordings only")
     a = ap.parse_args()
@@ -218,6 +246,8 @@ def main():
         TOKENS["<PARTNER>"] = "the partner speaks"; TOKENS["<SELF>"] = "own turn"
         if a.ticks:
             TOKENS["<T>"] = f"{a.ticks:g} s of the partner's run elapsed"
+    if a.prosody:
+        TOKENS.update({"<P_FALL>": "pitch falls", "<P_RISE>": "pitch rises", "<P_LOW>": "low pitch", "<P_LOUD>": "loud"})
     t0 = time.time()
     for sub in ("figures", "tables"):
         (a.out / sub).mkdir(parents=True, exist_ok=True)
@@ -261,7 +291,11 @@ def main():
         emo_rec = load_emotion(a.emotion, f) if a.emotion else None
         pid = partner_id(f, a.poses)
         has_partner = pid is not None and (a.poses / pid / "transcript.jsonl").exists()
-        runs = runs_of(words(pd), words(a.poses / pid) if has_partner else [], a.turn_gap)
+        pws_all = words(a.poses / pid) if has_partner else []
+        if a.prosody and pws_all and (a.prosody / f"{pid}.csv").exists():
+            stats["prosody_tokens"] += attach_prosody(pws_all, a.prosody / f"{pid}.csv", a.pause_short)
+            stats["prosody_recordings"] += 1
+        runs = runs_of(words(pd), pws_all, a.turn_gap)
         for i, (who, ws) in enumerate(runs):
             if who != 0:
                 continue
@@ -305,7 +339,7 @@ def main():
                     out.append(pc)
                 pbody = " ".join(out)
             if a.attach_listen:
-                pbody = re.sub(r" (<[CH]\d+>|<END_B>)", r"\1", " " + pbody).lstrip()
+                pbody = re.sub(r" (" + "|".join(map(re.escape, list(FAMILY.values()) + ["<END_B>"])) + ")", r"\1", " " + pbody).lstrip()
             body = ("<PARTNER>" if a.attach_listen and pbody.startswith("<") else "<PARTNER> ") + pbody + " <SELF> " + body; fams = fams | pfams
         assistant = (f"feeling: {t['feeling']}\n" if t["feeling"] else "") + body
         sp = split[t["participant"]]
