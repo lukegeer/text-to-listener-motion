@@ -5,8 +5,9 @@
 """Moves-vs-still and per-token breakdown of a dense head score run (2026-11-05).
 
 From score_tokens.py's per-position dump (tables/positions.csv) on a dense head corpus, for all, listening and speaking
-positions: top-1, the still share in gold and in the greedy prediction, top-1 on the moving steps with the most-common
-movement floor, and moves-or-still precision and recall of the greedy prediction, top-1 with a 95% bootstrap interval over people. Also precision and recall per token,
+positions: top-1 among all head tokens with a 95% bootstrap interval over people; then on the movement-token positions only
+(rest tokens set aside) the still share in gold and in the greedy prediction, moves-or-still precision, recall and base rate of
+the greedy prediction, and top-1 on the moving steps with the most-common-movement floor. Also precision and recall per token,
 overall and while listening. Writes breakdown.csv and per_type.csv under --out.
 
     uv run analyses/head_breakdown.py --score <score dir> --out <report dir>/tables
@@ -46,13 +47,17 @@ def main():
     for lab, sel in (("all", rows), ("listening", [r for r in rows if r["listening"] == "1"]), ("speaking", [r for r in rows if r["listening"] == "0"])):
         gold = [r["gold"] for r in sel]; pred = [r["pred"] for r in sel]; n = len(sel)
         gs = [g in still for g in gold]; ps = [p in still for p in pred]
-        mv = [i for i in range(n) if not gs[i]]
-        tp = sum(1 for i in range(n) if not gs[i] and not ps[i]); fp = sum(1 for i in range(n) if gs[i] and not ps[i]); fn = sum(1 for i in range(n) if not gs[i] and ps[i])
-        c = collections.Counter(gold[i] for i in mv)
         hit = [g == p for g, p in zip(gold, pred)]; lo, hi = people_ci(sel, hit)
-        out.append(dict(set=lab, n=n, n_people=len({r["participant"] for r in sel}), top1=round(sum(hit) / n, 4), top1_people_lo=lo, top1_people_hi=hi, gold_still_share=round(sum(gs) / n, 4), pred_still_share=round(sum(ps) / n, 4),
-                        n_movement=len(mv), top1_on_movement=round(sum(gold[i] == pred[i] for i in mv) / max(1, len(mv)), 4), floor_most_common_movement=round(c.most_common(1)[0][1] / len(mv), 4),
-                        moves_precision=round(tp / max(1, tp + fp), 4), moves_recall=round(tp / max(1, tp + fn), 4), moves_base_rate=round(len(mv) / n, 4)))
+        # moves-or-still is read on the movement-token positions only (rest tokens <H> set aside), as head_rhythm_baseline.py does
+        sel = [r for r in sel if r["gold"].startswith("<C")]; gold = [r["gold"] for r in sel]; pred = [r["pred"] for r in sel]; nC = len(sel)
+        gs = [g in still for g in gold]; ps = [p in still for p in pred]
+        mv = [i for i in range(nC) if not gs[i]]
+        tp = sum(1 for i in range(nC) if not gs[i] and not ps[i]); fp = sum(1 for i in range(nC) if gs[i] and not ps[i]); fn = sum(1 for i in range(nC) if not gs[i] and ps[i])
+        c = collections.Counter(gold[i] for i in mv)
+        out.append(dict(set=lab, n=n, n_people=len({r["participant"] for r in sel}), top1=round(sum(hit) / n, 4), top1_people_lo=lo, top1_people_hi=hi,
+                        n_movement_token_positions=nC, gold_still_share=round(sum(gs) / nC, 4), pred_still_share=round(sum(ps) / nC, 4),
+                        n_moving=len(mv), top1_on_moving=round(sum(gold[i] == pred[i] for i in mv) / max(1, len(mv)), 4), floor_most_common_moving=round(c.most_common(1)[0][1] / len(mv), 4),
+                        moves_precision=round(tp / max(1, tp + fp), 4), moves_recall=round(tp / max(1, tp + fn), 4), moves_base_rate=round(len(mv) / nC, 4)))
     with open(a.out / "breakdown.csv", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(out[0])); w.writeheader(); w.writerows(out)
     cg = collections.Counter(r["gold"] for r in rows); cp = collections.Counter(r["pred"] for r in rows); hit = collections.Counter(r["gold"] for r in rows if r["gold"] == r["pred"])

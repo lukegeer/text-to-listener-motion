@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["numpy", "scikit-learn"]
+# dependencies = ["numpy", "scikit-learn", "matplotlib"]
 # ///
 """The fair read of a dense head model on listening positions, and a words-free rhythm baseline beside it (2026-11-05).
 
@@ -10,7 +10,7 @@ matched call rate (movement called exactly as often as it occurs, so precision e
 over the listener's own previous head tokens in the listening span (no words, no pauses), fitted on the training corpus,
 scored the same way on the same positions, plus their top-1. Optionally the nod-window AUC (inside the annotator's NOD
 and HEAD_SHAKE windows against the other listening positions) for the model and the n-grams, from head_nod_check.py's
-time alignment. Writes tables/rhythm_baseline.csv and rhythm_baseline.json under --out.
+time alignment. Writes rhythm_baseline.csv and rhythm_baseline.json under --out and figures/rhythm_baseline.{png,pdf} beside it.
 
     uv run analyses/head_rhythm_baseline.py --score <score dir> --corpus ~/Documents/research/backbone_data/corpus_v13h --out <report dir>/tables/
 """
@@ -118,6 +118,22 @@ def main():
     json.dump(out, open(a.out / "rhythm_baseline.json", "w"), indent=1)
     for r in out:
         print(r)
+    import matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt
+    style = Path(__file__).resolve().parents[1] / "lib" / "style.mplstyle"
+    if style.exists():
+        plt.style.use(style)
+    (a.out.parent / "figures").mkdir(exist_ok=True)
+    fig, axes = plt.subplots(1, 2, figsize=(6.4, 2.6), sharey=False)
+    lab = [r["method"].replace("rhythm_", "").replace("_no_words", ", no words").replace("gram", "-gram") for r in out]; x = np.arange(len(out))
+    axes[0].bar(x, [r["matched_precision"] for r in out], yerr=[[r["matched_precision"] - r["matched_precision_people_lo"] for r in out], [r["matched_precision_people_hi"] - r["matched_precision"] for r in out]], capsize=2)
+    axes[0].axhline(out[0]["move_rate"], ls="--", lw=0.8, color="gray"); axes[0].set_ylabel("precision = recall at the matched rate"); axes[0].set_ylim(0, 0.9)
+    axes[1].bar(x, [r["auc_moves"] for r in out]); axes[1].axhline(0.5, ls="--", lw=0.8, color="gray"); axes[1].set_ylabel("AUC, moves or still"); axes[1].set_ylim(0, 0.9)
+    for ax in axes:
+        ax.set_xticks(x); ax.set_xticklabels(lab, rotation=25, ha="right")
+    fig.suptitle(f"listening movement positions, n {out[0]['n']}, {out[0]['n_people']} people; dashed = chance", fontsize=8)
+    fig.tight_layout()
+    for ext in ("png", "pdf"):
+        fig.savefig(a.out.parent / "figures" / f"rhythm_baseline.{ext}")
 
 
 if __name__ == "__main__":

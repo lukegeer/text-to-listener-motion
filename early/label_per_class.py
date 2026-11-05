@@ -8,7 +8,7 @@ From score_tokens.py's per-position dump (tables/positions.csv) of one or more s
 the gold count, the predicted count, precision and recall (ties broken by argmax, as the dump does); top-1 on the
 positions whose gold is a named class (not <OTHER>) beside the most-common-named floor; top-1 over all choice positions
 and over the listening ones, each with a 95% bootstrap interval over people (1,000 resamples). Writes per_class.csv,
-per_class.json and figures/per_class.{png,pdf} under --out.
+per_class.json and figures/per_class.{png,pdf} under --out (bars annotated with the number of calls and of marks).
 
     uv run analyses/label_per_class.py --score <score dir> [<score dir> ...] --out <report dir>
 """
@@ -34,6 +34,7 @@ def people_ci(rows, hit, n=1000, seed=0):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--score", type=Path, nargs="+", required=True)
+    ap.add_argument("--labels", nargs="+", help="panel titles, one per score dir (default the dir names)")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
     (a.out / "tables").mkdir(parents=True, exist_ok=True); (a.out / "figures").mkdir(exist_ok=True)
@@ -62,10 +63,12 @@ def main():
         plt.style.use(STYLE)
     fig, axes = plt.subplots(1, len(a.score), figsize=(3.4 * len(a.score), 2.6), sharey=True, squeeze=False)
     x = np.arange(len(CLASSES)); lab = [c.strip("<>").replace("_", " ").lower() for c in CLASSES]
-    for ax, d in zip(axes[0], a.score):
+    for ax, d, title in zip(axes[0], a.score, a.labels or [d.name for d in a.score]):
         pc = res[d.name]["per_class"]
         ax.bar(x - 0.2, [pc[c]["precision"] or 0 for c in CLASSES], 0.4, label="precision"); ax.bar(x + 0.2, [pc[c]["recall"] or 0 for c in CLASSES], 0.4, label="recall")
-        ax.set_xticks(x); ax.set_xticklabels(lab, rotation=30, ha="right"); ax.set_title(d.name, loc="left"); ax.set_ylim(0, 1)
+        for k, c in enumerate(CLASSES):  # the counts the bars rest on: calls under precision, marks under recall
+            ax.text(k - 0.2, (pc[c]["precision"] or 0) + 0.02, str(pc[c]["pred_n"]), ha="center", fontsize=5); ax.text(k + 0.2, (pc[c]["recall"] or 0) + 0.02, str(pc[c]["gold_n"]), ha="center", fontsize=5)
+        ax.set_xticks(x); ax.set_xticklabels(lab, rotation=30, ha="right"); ax.set_title(f"{title} (n {res[d.name]['n']}, {res[d.name]['n_people']} people)", loc="left", fontsize=7); ax.set_ylim(0, 1.1)
     axes[0, 0].set_ylabel("share"); axes[0, 0].legend(frameon=False)
     fig.tight_layout()
     for ext in ("png", "pdf"):
