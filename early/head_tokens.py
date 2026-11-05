@@ -1,11 +1,11 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["numpy", "scipy", "scikit-learn", "matplotlib"]
+# dependencies = ["numpy", "scikit-learn", "matplotlib"]
 # ///
 """Dense head tokens from the face tracker, two layers (2026-11-05, the dense head-state plan).
 
 The tracker's head rotation (seamless_movement/alignment_head_rotation, pitch x, yaw y, roll z, 30 Hz) is split into a
-resting layer, the 5 s moving average (where the head sits), and a movement layer, the rest subtracted (how it moves).
+resting layer, the trailing 5 s mean (where the head has been sitting; trailing so no token carries future pose), and a movement layer, the rest subtracted (how it moves).
 Movement: non-overlapping 0.5 s pieces (15 frames) relative to their own first frame, k-means into --k-move types on the
 training people, one token per piece. Rest: the resting layer sampled on the 0.5 s grid, k-means into --k-rest states
 (absolute degrees); a rest token at every 5 s grid point and wherever the state changes and holds for 2 s. Pieces with
@@ -19,7 +19,6 @@ import argparse, csv, json, sys, time
 from pathlib import Path
 
 import numpy as np
-from scipy.ndimage import uniform_filter1d
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from lib.seamless import D, FPS, participant  # noqa: E402
@@ -37,7 +36,9 @@ def load(movement, f):
     Ri = R.copy(); t = np.arange(len(R))
     for k in range(3):  # fill invalid frames by interpolation so the moving average has no holes
         Ri[~v, k] = np.interp(t[~v], t[v], R[v, k])
-    rest = uniform_filter1d(Ri, REST_WIN, axis=0, mode="nearest")
+    # trailing (causal) mean over the last REST_WIN frames: a rest token never carries where the head goes next
+    cs = np.cumsum(np.vstack([np.zeros((1, 3)), Ri]), 0); n = np.arange(1, len(Ri) + 1); lo = np.maximum(0, n - REST_WIN)
+    rest = (cs[n] - cs[lo]) / (n - lo)[:, None]
     return Ri - rest, rest, v
 
 

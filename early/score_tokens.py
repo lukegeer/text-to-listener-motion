@@ -19,7 +19,7 @@ positions (inside the partner span) and the speaking positions (after <SELF>) se
 Baselines on the same positions from train.jsonl: unigram (token frequency) and bigram
 (token given the previous special token in the turn, <s> at the start), add-0.5 smoothing.
 --no-persona scores the same turns with the dials sentence cut from the system prompt.
-Outputs under --out: results.json, run.json, tables/per_token.csv, figures/perplexity.png/pdf.
+Outputs under --out: results.json, run.json, tables/per_token.csv, tables/positions.csv (one row per choice position: turn, gold, top-1 among the choice set, both probabilities) with positions_probs.npy (the probability over the choice set per row, choice order), figures/perplexity.png/pdf.
 
     uv run analyses/score_tokens.py --adapter ~/backbone/runs/v0b/adapter --out <dir>      # GPU machine
     uv run analyses/score_tokens.py --smoke --adapter <smoke adapter> --out <scratch>       # 0.8B, 40 turns
@@ -88,7 +88,7 @@ def rank_of(probs, true_idx):
 
 
 @torch.no_grad()
-def score_model(model, tok, enc, ids_all, ids_choice, batch, device, self_id=None):
+def score_model(model, tok, enc, ids_all, ids_choice, batch, device, self_id=None, dump=None, names=None):
     """enc: [(ids, labels, pos->prev token)]. Returns tallies for the full set, the choice set, and the listening
     (before <SELF>) and speaking positions of the full set and of the choice set."""
     all_t, choice_t, listen_t, speak_t, lc_t, sc_t = Tally(), Tally(), Tally(), Tally(), Tally(), Tally()
@@ -113,6 +113,9 @@ def score_model(model, tok, enc, ids_all, ids_choice, batch, device, self_id=Non
             if t in choice_idx:
                 sub = torch.log_softmax(logits[k, choice_ids], -1)
                 choice_t.add(ce_full, -float(sub[choice_idx[t]]), rank_of(sub, choice_idx[t]))
+                if dump is not None:  # one row per choice position: the turn, the gold token, the top-1 among the choice set and both probabilities
+                    j = int(sub.argmax())
+                    dump.append((b[int(rows[k])][2], int(cols[k]), int(cols[k] < first_self[rows[k]]), names[choice_idx[t]], names[j], round(math.exp(float(sub[choice_idx[t]])), 4), round(math.exp(float(sub[j])), 4), sub.exp().cpu().numpy()))
                 (lc_t if cols[k] < first_self[rows[k]] else sc_t).add(ce_full, -float(sub[choice_idx[t]]), rank_of(sub, choice_idx[t]))
     return dict(all=all_t.out(), choice=choice_t.out(), listening=listen_t.out(), speaking=speak_t.out(), listening_choice=lc_t.out(), speaking_choice=sc_t.out())
 
@@ -156,7 +159,7 @@ def main():
 
     tokens = json.load(open(a.corpus / "tokens.json")); vocab = set(tokens) - MARKERS
     choice = [t for t in a.choice_set if t in vocab] or sorted(t for t in vocab if t.startswith(("<C", "<H")))  # codebook corpus: every cluster token of both streams
-    test = [e for e in map(json.loads, open(a.corpus / f"{a.split}.jsonl")) if e["n_words"] >= a.min_words and e["n_behavior_tokens"] > 0]
+    test = [e for e in map(json.loads, open(a.corpus / f"{a.split}.jsonl")) if e["n_words"] >= a.min_words and (e["n_behavior_tokens"] > 0 or e.get("n_listen_tokens", 0) > 0)]  # a turn counts with a token in its own speech or in its listening span
     if a.n_per_person:
         by = collections.defaultdict(list)
         for e in test:
@@ -212,7 +215,7 @@ def main():
                 continue
             if not strip_persona:
                 kept.add(n)
-            out.append((r[0], r[1], None))
+            out.append((r[0], r[1], n))
             if not strip_persona:
                 prev = "<s>"
                 for t, listening in own_tokens(e["messages"][-1]["content"]):
@@ -224,8 +227,15 @@ def main():
     results = dict(n_turns=len(enc), n_people=len({e["participant"] for e in test}), n_positions=len(positions),
                    n_choice_positions=sum(t in choice for _, t, _ in positions), n_listening_positions=sum(l for _, _, l in positions),
                    tokens=len(vocab), choice_set=choice, dropped_over_max_len=len(test) - len(enc), methods={})
-    results["methods"]["model"] = score_model(model, tok, enc, ids_all, ids_choice, a.batch, a.device, self_id)
+    dump = []
+    results["methods"]["model"] = score_model(model, tok, enc, ids_all, ids_choice, a.batch, a.device, self_id, dump, choice)
     results["seconds_model"] = round(time.time() - t0, 1)
+    with open(a.out / "tables" / "positions.csv", "w", newline="") as f:
+        w = csv.writer(f); w.writerow(["turn", "participant", "pos", "listening", "gold", "pred", "p_gold", "p_pred"])
+        for n, pos, listening, gold, pred, pg, pp, _ in dump:
+            w.writerow([f"{test[n]['file_id']}:{test[n]['turn']}", test[n]["participant"], pos, listening, gold, pred, pg, pp])
+    if dump:  # the full probability over the choice set per row of positions.csv, columns in choice order
+        np.save(a.out / "tables" / "positions_probs.npy", np.stack([d[-1] for d in dump]).astype(np.float32))
     if a.no_persona:
         enc_np, _ = encoded(True)
         results["methods"]["no_persona"] = score_model(model, tok, enc_np, ids_all, ids_choice, a.batch, a.device, self_id)
