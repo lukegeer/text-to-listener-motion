@@ -48,6 +48,7 @@ FAMILY = {"illustrator": "<ILLUSTRATOR>", "self_contact": "<SELF_CONTACT>", "han
           "posture": "<POSTURE>", "head": "<HEAD>"}
 SIDE = {"left": "<L>", "right": "<R>", "both": "<BOTH>"}
 SIZE = {"small": "<SMALL>", "medium": "<MEDIUM>", "large": "<LARGE>"}
+NO_END = False  # --no-end-token
 TARGET = {"face": "<FACE>", "head": "<HEAD_T>", "neck": "<NECK>", "body": "<BODY>"}
 # token -> plain name; the trainer initialises each new row from the sub-words of the name
 TOKENS = {"<LAT_SHORT>": "answers quickly", "<LAT_LONG>": "answers after a wait",
@@ -176,7 +177,7 @@ def render(ws, events, lat_tok, pause_short, pause_long):
         if e["family"] in ("self_contact", "face_touch") and e["target"] in TARGET:
             toks.append(TARGET[e["target"]])
         before[i] += toks
-        if j > i:
+        if j > i and not NO_END:
             after[j].append("<END_B>")
         fams.add(e["family"])
     out, n_tok = ([lat_tok] if lat_tok else []), 0
@@ -219,9 +220,12 @@ def main():
     ap.add_argument("--prosody", type=Path, help="extract_prosody.py's folder: pitch and loudness tokens after the partner's phrase-end words (<P_FALL>, <P_RISE>, <P_LOW>, <P_LOUD>)")
     ap.add_argument("--classes", action="store_true", help="events from the five-class labeler (label_corpus.py --model labeler_v2*): nod, head_shake, face_touch, hand_gesture, other")
     ap.add_argument("--smoke", action="store_true", help="10 recordings only")
+    ap.add_argument("--no-end-token", action="store_true", help="dense codebooks (corpus v13h): never write <END_B>, every token is a fixed step")
+    ap.add_argument("--recs-from-codebook", action="store_true", help="with --codebook: only recordings that have codebook units (the events dir still names the split)")
     a = ap.parse_args()
     codebook = collections.defaultdict(list)
-    global FAMILY, HAND, TOKENS
+    global FAMILY, HAND, TOKENS, NO_END
+    NO_END = a.no_end_token
     if a.classes:
         FAMILY = {"nod": "<NOD>", "head_shake": "<HEAD_SHAKE>", "face_touch": "<FACE_TOUCH>", "hand_gesture": "<HAND_GESTURE>", "other": "<OTHER>"}
         HAND = ("face_touch", "hand_gesture")
@@ -241,7 +245,8 @@ def main():
         HAND = ()
         TOKENS = {k: v for k, v in TOKENS.items() if k.startswith(("<LAT_", "<PAUSE_"))}
         TOKENS.update({f"<{c}>": (names[c].lower().replace("_", " ") + f" movement {c}") if names[c] else f"movement {c}" for c in sorted(names)})
-        TOKENS["<END_B>"] = "movement ends"
+        if not NO_END:
+            TOKENS["<END_B>"] = "movement ends"
     if a.dyadic:
         TOKENS["<PARTNER>"] = "the partner speaks"; TOKENS["<SELF>"] = "own turn"
         if a.ticks:
@@ -264,6 +269,8 @@ def main():
     for r in csv.DictReader(open(a.windows)):
         split[r["participant"]] = r["split"]
     recs = sorted(f.stem for f in a.events_dir.glob("*.csv") if f.stem != "events_all")
+    if a.recs_from_codebook:
+        recs = [f for f in recs if f in codebook]
     if a.smoke:
         recs = recs[:10]
     people = sorted({participant(f) for f in recs})
