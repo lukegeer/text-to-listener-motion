@@ -12,7 +12,7 @@ import argparse, collections, csv, random, sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from lib.seamless import D  # noqa: E402
+from lib.seamless import D, partner_id, words  # noqa: E402
 
 LABELS = {"nod": {"NOD"}, "head_shake": {"HEAD_SHAKE"}, "face_touch": {"FACE_TOUCH"}, "hand": {"OPEN_PALMS", "HANDS_CLASPED"}}
 HEAD = {"NOD", "HEAD_SHAKE"}
@@ -22,12 +22,25 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--n", type=int, default=20)
     ap.add_argument("--max-recordings", type=int, default=25)
+    ap.add_argument("--listening", action="store_true", help="only moments where the partner speaks and the person does not (controls too)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
     rng = random.Random(a.seed)
     place = {r["file_id"]: r["place"] for r in csv.DictReader(open(D / "seamless_movement" / "where.csv")) if r["place"]}
     rows = [r for r in csv.DictReader(open(D / "seamless_windows" / "windows.csv")) if r["file_id"] in place]
+    if a.listening:
+        W = {}
+        def ws(fid):
+            if fid not in W:
+                W[fid] = words(D / "seamless_pose" / fid)
+            return W[fid]
+        def listening(r):
+            s, e = (float(r["annot_start_s"]), float(r["annot_end_s"])) if r["kind"] == "annotated" else (float(r["start_s"]), float(r["end_s"]))
+            pid = partner_id(r["file_id"])
+            own = any(w["start"] < e and w["end"] > s for w in ws(r["file_id"]))
+            return bool(pid) and not own and any(w["start"] < e and w["end"] > s for w in ws(pid))
+        rows = [r for r in rows if r["kind"] in ("annotated", "masked") and listening(r)]
     cand = collections.defaultdict(list)
     for r in rows:
         cats = set(r["categories"].split("|"))

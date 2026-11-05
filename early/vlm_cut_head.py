@@ -46,6 +46,8 @@ def main():
     kp = {}
     for r in rows:
         fid = r["file_id"]
+        if not (a.video / f"{fid}.mp4").exists():
+            print(r["clip"], "no video", flush=True); continue
         if fid not in kp:
             kp[fid] = np.load(a.video / f"{fid}_keypoints.npy", mmap_mode="r")
         s0 = max(0.0, float(r["start_s"]) - 0.5); e0 = min(float(r["end_s"]), float(r["start_s"]) + a.max_s)
