@@ -17,3 +17,20 @@ rsync -a ~/Documents/research/backbone_data/corpus_v1/ gpu:~/backbone/corpus_v1/
 - Expected size: 78,026 train examples at batch 8 x accumulation 2 is about 4,900 steps, 200 of them stage 1; eval on 500 val examples every 500 steps. Memory: 9B bf16 is 18 GB plus LoRA and checkpointed activations; if it does not fit, `--batch 4 --grad-accum 4`, then `--model Qwen/Qwen3.5-4B` (the plan's fallback).
 - Speed: Qwen3.5's linear-attention layers fall back to a slow pure-torch path unless `flash-linear-attention` and `causal-conv1d` are installed; add them with `uv run --with flash-linear-attention --with causal-conv1d train/train.py ...` if the first steps are slow. Not tested.
 - Copy back: `rsync -a gpu:~/backbone/runs/v0/ ~/Documents/research/backbone_data/runs/v0/`.
+
+## AMUSE fine-tune (listener diffuser, 2026-11-14)
+
+AMUSE (MPI, CVPR 2024) is a latent diffusion speech-to-gesture model: a motion VAE squashes 10 s of SMPL-X motion into one 128-d token and a transformer denoiser diffuses that token conditioned on three audio vectors. Its frozen VAE does not reconstruct Seamless motion (about 21 deg per joint, head timing lost even on its own output; numbers in ~/Documents/research/backbone_data/demo_models/recon/), so we fine-tune VAE and denoiser together on Seamless listener chunks, with the summary grown to ten tokens per chunk and condition dropout for guidance. The code runs inside the AMUSE clone on the GPU machine (`~/backbone/demo_models/amuse`, conda env `amuse`, python 3.10 + torch 2.7 cu128, shims for pickle5 and pytorch3d) because of its dependencies; the three scripts are copied into `hf/amuse-lpdm/` there.
+
+```
+# Mac: chunks, then copy
+cd scripts && uv run train/amuse_chunks.py --pose ~/Documents/research/backbone_data/seamless_pose --windows ~/Documents/research/backbone_data/seamless_windows/windows.csv --out ~/Documents/research/backbone_data/amuse_ft
+rsync -a ~/Documents/research/backbone_data/amuse_ft/chunks.csv ~/Documents/research/backbone_data/amuse_ft/chunks_poses.npy gpu:~/backbone/amuse_ft/
+# GPU machine: partner audio (dl_audio.sh in ~/backbone/amuse_ft, 16 kHz mono), audio conditions, fine-tune
+cd ~/backbone/demo_models/amuse/hf/amuse-lpdm
+~/miniconda3/envs/amuse/bin/python amuse_audio_feats.py ~/backbone/demo_models/amuse/hf/amuse-audio ~/backbone/amuse_ft
+~/miniconda3/envs/amuse/bin/python amuse_finetune.py --audio-root ~/backbone/demo_models/amuse/hf/amuse-audio --ft ~/backbone/amuse_ft --out ~/backbone/amuse_ft/runs/listen_tok10 --latent-tokens 10 --epochs 100
+```
+- Speed: 0.23 s per step of 32 chunks, 225 steps per epoch, about 1 min per epoch with the eval on a 5090 shared with another job.
+- Before training (held-out listen chunks, ten tokens): reconstruction MSE 0.048, joint error 22 deg, head-speed correlation 0.02. The eval line in log.jsonl has the same fields per epoch.
+- Demo: `amuse_finetune.py ... --demo ~/backbone/amuse_ft/runs/listen_tok10/last.pt --guidance 2.5 --out <dir>` writes `<file>_<start>_{gt,rec,gen}.npz`; render with `~/backbone/demo_models/render_npz.py`.

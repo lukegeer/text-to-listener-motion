@@ -1,0 +1,170 @@
+"""Fine-tune AMUSE's motion VAE and latent denoiser on Seamless chunks (listener by default).
+
+Same recipe as AMUSE's own LPDM training: feature reconstruction + KL on the VAE, epsilon prediction on the detached
+latent for the denoiser, all weights trainable, AdamW. Two additions: `--latent-tokens N` grows the VAE summary from one
+token per 10 s to N (the pretrained token is copied N times), and `--cond-drop p` zeroes each audio condition group with
+probability p so the denoiser can be sampled with classifier-free guidance. Their joint loss is off for SMPL-X data in
+their config too, and their "gen" term carried no gradient, so neither is here.
+
+Runs on the GPU machine inside the amuse conda env from hf/amuse-lpdm:
+    python amuse_finetune.py --audio-root <amuse-audio> --ft <dir with chunks.csv, chunks_poses.npy, audio_feats.npz> --out <run dir>
+    python amuse_finetune.py ... --demo <checkpoint.pt> --guidance 2.5     # generate for test chunks, write npz for render_npz.py
+"""
+import argparse, csv, json, sys, time
+from pathlib import Path
+import numpy as np, torch, torch.nn as nn, torch.nn.functional as F
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import infer_npz as I
+import pytorch3d.transforms as p3d
+from scipy.spatial.transform import Rotation as R
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--audio-root", required=True); ap.add_argument("--ft", required=True); ap.add_argument("--out", required=True)
+ap.add_argument("--kinds", default="listen"); ap.add_argument("--latent-tokens", type=int, default=1)
+ap.add_argument("--epochs", type=int, default=60); ap.add_argument("--batch", type=int, default=32); ap.add_argument("--lr", type=float, default=1e-4)
+ap.add_argument("--cond-drop", type=float, default=0.1); ap.add_argument("--max-steps", type=int, default=0, help="stop after this many steps (timing)")
+ap.add_argument("--fresh-vae", action="store_true", help="re-initialize the VAE instead of starting from AMUSE's")
+ap.add_argument("--resume", default=""); ap.add_argument("--demo", default="", help="checkpoint to sample from"); ap.add_argument("--guidance", type=float, default=2.5)
+ap.add_argument("--demo-n", type=int, default=16); ap.add_argument("--seed", type=int, default=0)
+a = ap.parse_args()
+torch.manual_seed(a.seed); np.random.seed(a.seed)
+dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
+
+# ---- pretrained AMUSE ----
+_load = torch.load
+torch.load = lambda *x, **k: _load(*x, **{**k, "map_location": "cpu"})
+repo = I.resolve_repo_root(Path(I.__file__).resolve(), None)
+cfg = I.load_config(repo, "base_new.json")
+lpdm_dir = I.locate_checkpoint_dir(repo, cfg["TRAIN_PARAM"]["latent_diffusion"]["pretrained_lpdm"], I.is_lpdm_checkpoint_dir, "lpdm")
+audio_dir = I.locate_checkpoint_dir(Path(a.audio_root).resolve(), cfg["TRAIN_PARAM"]["latent_diffusion"]["pretrained_ast"], I.is_audio_checkpoint_dir, "audio")
+cfg["TRAIN_PARAM"]["latent_diffusion"]["pretrained_lpdm"] = lpdm_dir.name
+cfg["TRAIN_PARAM"]["latent_diffusion"]["pretrained_ast"] = audio_dir.name
+proc = I.prepare_runtime_root(repo, lpdm_dir, audio_dir, out / ".amuse_runtime")
+model, _ = I.build_model(repo, cfg, proc, dev)
+vae, den = model.pretrained_vae.vae_base_arch.to(dev), model.denoiser.to(dev)
+import diffusers
+nsc = model.ldm_cfg["noisy_scheduler"]
+train_sched = diffusers.DDPMScheduler(num_train_timesteps=nsc["num_train_timesteps"], beta_start=nsc["beta_start"], beta_end=nsc["beta_end"],
+                                      beta_schedule=nsc["beta_schedule"], variance_type=nsc["variance_type"], clip_sample=nsc["clip_sample"], prediction_type=nsc["prediction_type"])
+LAM_KL = model.ldm_cfg["losses"]["LAMBDA_KL"]
+T, D = 300, 128
+
+if a.fresh_vae:
+    for m in vae.modules():
+        if hasattr(m, "reset_parameters"): m.reset_parameters()
+if a.latent_tokens != vae.latent_size:
+    N = a.latent_tokens; tok = vae.global_motion_token.data; mu, lv = tok[:vae.latent_size], tok[vae.latent_size:]
+    rep = lambda t: t.mean(0, keepdim=True).repeat(N, 1) + 0.02 * torch.randn(N, D, device=t.device)
+    vae.global_motion_token = nn.Parameter(torch.cat([rep(mu), rep(lv)])); vae.latent_size = N
+S = vae.latent_size
+for p in list(vae.parameters()) + list(den.parameters()): p.requires_grad = True
+
+# ---- data ----
+ft = Path(a.ft)
+rows = list(csv.DictReader(open(ft / "chunks.csv")))
+poses = np.load(ft / "chunks_poses.npy", mmap_mode="r")
+af = np.load(ft / "audio_feats.npz")
+kinds = set(a.kinds.split(","))
+ok = af["has_audio"]
+tr_idx = np.array([int(r["idx"]) for r in rows if r["split"] == "train" and r["kind"] in kinds and ok[int(r["idx"])]])
+te_idx = np.array([int(r["idx"]) for r in rows if r["split"] == "test" and r["kind"] in kinds and ok[int(r["idx"])]])
+print(f"train chunks {len(tr_idx)}, test chunks {len(te_idx)}, latent tokens {S}, device {dev}", flush=True)
+TRANS = torch.tensor([0.0, 1.28, 0.0], device=dev)
+
+def feats_of(idx):  # chunk indices -> (B,300,333) 6D rotations + constant root
+    aa = torch.from_numpy(np.ascontiguousarray(poses[np.sort(idx)])).to(dev).float()
+    r6 = p3d.matrix_to_rotation_6d(p3d.axis_angle_to_matrix(aa)).reshape(len(idx), T, 330)
+    return torch.cat([r6, TRANS.expand(len(idx), T, 3)], -1)
+def conds_of(idx, drop):
+    idx = np.sort(idx); c = [torch.from_numpy(af[k][idx]).to(dev)[:, None, :] for k in ("con", "emo", "sty")]
+    if drop > 0:
+        c = [x * (torch.rand(len(idx), 1, 1, device=dev) >= drop).float() for x in c]
+    return c
+def to_aa(f):  # (B,300,333) -> (B,300,55,3) axis-angle numpy
+    return p3d.matrix_to_axis_angle(p3d.rotation_6d_to_matrix(f[..., :330].reshape(f.shape[0], T, 55, 6))).cpu().numpy()
+def decode(z, B):
+    r = vae.decode(z=z, lengths=[T] * B)
+    return r if r.shape[0] == B else r.permute(1, 0, 2)
+
+@torch.no_grad()
+def sample(conds, B, guidance):
+    sched = model.scheduler; sched.set_timesteps(model.num_inference_timesteps)
+    z = torch.randn(B, S, D, device=dev) * sched.init_noise_sigma
+    zero = [torch.zeros_like(c) for c in conds]
+    for t in sched.timesteps.to(dev):
+        e_c = den(sample=z, timestep=t, con_hidden=conds[0], emo_hidden=conds[1], sty_hidden=conds[2], lengths=[T] * B)[0]
+        e_u = den(sample=z, timestep=t, con_hidden=zero[0], emo_hidden=zero[1], sty_hidden=zero[2], lengths=[T] * B)[0]
+        z = sched.step(e_u + guidance * (e_c - e_u), t, z, eta=model.eta).prev_sample
+    return decode(z.permute(1, 0, 2), B)
+
+def head_metrics(g, r):  # per-chunk numpy (300,55,3): body joint error, head speed correlation
+    err = np.degrees((R.from_rotvec(g[:, :22].reshape(-1, 3)) * R.from_rotvec(r[:, :22].reshape(-1, 3)).inv()).magnitude()).mean()
+    sp = lambda x: np.degrees((R.from_rotvec(x[1:]) * R.from_rotvec(x[:-1]).inv()).magnitude())
+    hg, hr = sp(g[:, 15]) + sp(g[:, 12]), sp(r[:, 15]) + sp(r[:, 12])
+    return float(err), float(np.corrcoef(hg, hr)[0, 1]), float(hr.mean() / max(hg.mean(), 1e-6))
+
+@torch.no_grad()
+def evaluate(n=256):
+    vae.eval(); den.eval(); idx = te_idx[:n]; m = dict(rec=0.0, diff=0.0, joint_err=[], head_corr=[], head_ratio=[])
+    for i in range(0, len(idx), a.batch):
+        b = idx[i:i + a.batch]; f = feats_of(b); B = len(b)
+        z, dist = vae.encode(features=f, lengths=[T] * B); rst = decode(dist.loc, B)
+        m["rec"] += F.mse_loss(rst, f, reduction="sum").item() / f.numel() * B
+        zl = dist.loc.permute(1, 0, 2); noise = torch.randn_like(zl); t = torch.randint(0, nsc["num_train_timesteps"], (B,), device=dev)
+        c = conds_of(b, 0.0)
+        pred = den(sample=train_sched.add_noise(zl, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B)[0]
+        m["diff"] += F.mse_loss(pred, noise).item() * B
+        for g, r in zip(to_aa(f), to_aa(rst)):
+            e, hc, hr = head_metrics(g, r); m["joint_err"].append(e); m["head_corr"].append(hc); m["head_ratio"].append(hr)
+    vae.train(); den.train()
+    return dict(rec=m["rec"] / len(idx), diff=m["diff"] / len(idx), joint_err=float(np.mean(m["joint_err"])), head_corr=float(np.nanmean(m["head_corr"])), head_ratio=float(np.mean(m["head_ratio"])))
+
+def save(path, epoch):
+    torch.save(dict(vae=vae.state_dict(), denoiser=den.state_dict(), latent_tokens=S, epoch=epoch, args=vars(a)), path)
+
+# ---- demo ----
+if a.demo:
+    ck = torch.load(a.demo); vae.load_state_dict(ck["vae"]); den.load_state_dict(ck["denoiser"]); vae.eval(); den.eval()
+    idx = te_idx[:a.demo_n]; f = feats_of(idx); B = len(idx)
+    gen = sample(conds_of(idx, 0.0), B, a.guidance); rec = decode(vae.encode(features=f, lengths=[T] * B)[1].loc, B)
+    for name, arr in (("gt", to_aa(f)), ("rec", to_aa(rec)), ("gen", to_aa(gen))):
+        for k, i in enumerate(np.sort(idx)):
+            r = rows[i]
+            np.savez(out / f"{r['file_id']}_{int(float(r['start_s'])):04d}_{name}.npz", betas=np.zeros(300, np.float32), poses=arr[k].reshape(T, 165).astype(np.float32),
+                     expressions=np.zeros((T, 100), np.float32), trans=np.tile([0, 1.28, 0], (T, 1)).astype(np.float32), model="smplx2020", gender="neutral", mocap_frame_rate=30)
+    ms = [head_metrics(g, r) for g, r in zip(to_aa(f), to_aa(gen))]
+    print("gen vs gt: joint_err %.1f deg, head_corr %.2f, head_ratio %.2f" % tuple(np.nanmean(ms, 0)), "DEMO_DONE", flush=True)
+    sys.exit()
+
+# ---- train ----
+opt = torch.optim.AdamW(list(vae.parameters()) + list(den.parameters()), lr=a.lr)
+start = 0
+if a.resume:
+    ck = torch.load(a.resume); vae.load_state_dict(ck["vae"]); den.load_state_dict(ck["denoiser"]); start = ck["epoch"] + 1
+log = open(out / "log.jsonl", "a")
+print("before:", json.dumps(evaluate()), flush=True)
+step = 0
+for epoch in range(start, a.epochs):
+    t0 = time.time(); perm = np.random.permutation(tr_idx); agg = dict(rec=0.0, kl=0.0, diff=0.0, n=0)
+    for i in range(0, len(perm) - a.batch + 1, a.batch):
+        b = perm[i:i + a.batch]; f = feats_of(b); B = len(b)
+        z, dist = vae.encode(features=f, lengths=[T] * B)
+        rst = decode(z, B)
+        rec = F.mse_loss(rst, f)
+        kl = torch.distributions.kl_divergence(dist, torch.distributions.Normal(torch.zeros_like(dist.loc), torch.ones_like(dist.scale))).mean()
+        zl = z.detach().permute(1, 0, 2); noise = torch.randn_like(zl); t = torch.randint(0, nsc["num_train_timesteps"], (B,), device=dev)
+        c = conds_of(b, a.cond_drop)
+        pred = den(sample=train_sched.add_noise(zl, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B)[0]
+        diff = F.mse_loss(pred, noise)
+        loss = rec + LAM_KL * kl + diff
+        opt.zero_grad(set_to_none=True); loss.backward(); opt.step()
+        agg["rec"] += rec.item(); agg["kl"] += kl.item(); agg["diff"] += diff.item(); agg["n"] += 1; step += 1
+        if step % 100 == 0: print(f"ep {epoch} step {step} rec {rec.item():.5f} kl {kl.item():.3f} diff {diff.item():.4f} {time.time() - t0:.0f}s", flush=True)
+        if a.max_steps and step >= a.max_steps: print(f"{a.max_steps} steps in {time.time() - t0:.1f}s, {len(tr_idx) // a.batch} steps per epoch", flush=True); sys.exit()
+    ev = evaluate(); rec_ = {k: agg[k] / max(agg["n"], 1) for k in ("rec", "kl", "diff")}
+    line = dict(epoch=epoch, time_s=round(time.time() - t0), train=rec_, test=ev); log.write(json.dumps(line) + "\n"); log.flush()
+    print(json.dumps(line), flush=True)
+    save(out / "last.pt", epoch)
+    if epoch % 10 == 9: save(out / f"epoch{epoch:03d}.pt", epoch)
+print("TRAIN_DONE", flush=True)
