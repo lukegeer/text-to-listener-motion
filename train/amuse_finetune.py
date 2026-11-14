@@ -31,6 +31,7 @@ ap.add_argument("--vel-weight", type=float, default=0.0, help="weight of the fra
 ap.add_argument("--raw", action="store_true", help="diffuse the 300 x 333 pose features directly, no VAE (AMUSE's diffusion_only mode)")
 ap.add_argument("--pred", default="eps", choices=["eps", "x0"], help="denoiser target: the noise (AMUSE) or the clean sample (MDM)")
 ap.add_argument("--fresh-den", action="store_true", help="re-initialize the denoiser instead of starting from AMUSE's weights")
+ap.add_argument("--pre-norm", action="store_true", help="pre-norm transformer layers (AMUSE's are post-norm, which collapsed to a constant pose on 300-frame sequences)")
 ap.add_argument("--sine-pe", action="store_true", help="fixed sine position encoding over the frames instead of AMUSE's learned table (random per frame when fresh)")
 a = ap.parse_args()
 torch.manual_seed(a.seed); np.random.seed(a.seed)
@@ -75,6 +76,12 @@ if a.raw:  # the denoiser works on the pose sequence itself; new in/out projecti
 if a.fresh_den:
     for m in den.modules():
         if hasattr(m, "reset_parameters"): m.reset_parameters()
+if a.pre_norm:
+    n_pre = 0
+    for m in den.modules():
+        for attr in ("norm_first", "normalize_before"):
+            if hasattr(m, attr): setattr(m, attr, True); n_pre += 1
+    print(f"pre-norm set on {n_pre} modules", flush=True)
 if a.sine_pe:
     class SinePE(nn.Module):
         def __init__(self, d, n=512):
