@@ -29,6 +29,8 @@ ap.add_argument("--demo-n", type=int, default=16); ap.add_argument("--seed", typ
 ap.add_argument("--head-weight", type=float, default=1.0, help="weight of the neck and head rotation features in the reconstruction loss")
 ap.add_argument("--vel-weight", type=float, default=0.0, help="weight of the frame-to-frame velocity reconstruction loss")
 ap.add_argument("--raw", action="store_true", help="diffuse the 300 x 333 pose features directly, no VAE (AMUSE's diffusion_only mode)")
+ap.add_argument("--pred", default="eps", choices=["eps", "x0"], help="denoiser target: the noise (AMUSE) or the clean sample (MDM)")
+ap.add_argument("--fresh-den", action="store_true", help="re-initialize the denoiser instead of starting from AMUSE's weights")
 a = ap.parse_args()
 torch.manual_seed(a.seed); np.random.seed(a.seed)
 dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -48,8 +50,13 @@ model, _ = I.build_model(repo, cfg, proc, dev)
 vae, den = model.pretrained_vae.vae_base_arch.to(dev), model.denoiser.to(dev)
 import diffusers
 nsc = model.ldm_cfg["noisy_scheduler"]
+PT = "epsilon" if a.pred == "eps" else "sample"
 train_sched = diffusers.DDPMScheduler(num_train_timesteps=nsc["num_train_timesteps"], beta_start=nsc["beta_start"], beta_end=nsc["beta_end"],
-                                      beta_schedule=nsc["beta_schedule"], variance_type=nsc["variance_type"], clip_sample=nsc["clip_sample"], prediction_type=nsc["prediction_type"])
+                                      beta_schedule=nsc["beta_schedule"], variance_type=nsc["variance_type"], clip_sample=nsc["clip_sample"], prediction_type=PT)
+sc = model.ldm_cfg["scheduler"]
+ddim = diffusers.DDIMScheduler(num_train_timesteps=sc["num_train_timesteps"], beta_start=sc["beta_start"], beta_end=sc["beta_end"], beta_schedule=sc["beta_schedule"],
+                               set_alpha_to_one=sc["set_alpha_to_one"], steps_offset=sc["steps_offset"], prediction_type=PT)
+def target_of(f, noise): return noise if a.pred == "eps" else f
 LAM_KL = model.ldm_cfg["losses"]["LAMBDA_KL"]
 T, D = 300, 128
 
@@ -64,6 +71,9 @@ S = vae.latent_size
 if a.raw:  # the denoiser works on the pose sequence itself; new in/out projections, the transformer keeps AMUSE's weights
     den.diffusion_only = True
     den.pose_embd = nn.Linear(333, den.latent_dim).to(dev); den.pose_proj = nn.Linear(den.latent_dim, 333).to(dev)
+if a.fresh_den:
+    for m in den.modules():
+        if hasattr(m, "reset_parameters"): m.reset_parameters()
 for p in list(vae.parameters()) + list(den.parameters()): p.requires_grad = True
 
 # ---- data ----
@@ -97,7 +107,7 @@ def decode(z, B):
 
 @torch.no_grad()
 def sample(conds, B, guidance):
-    sched = model.scheduler; sched.set_timesteps(model.num_inference_timesteps)
+    sched = ddim; sched.set_timesteps(model.num_inference_timesteps)
     z = torch.randn((B, T, 333) if a.raw else (B, S, D), device=dev) * sched.init_noise_sigma
     zero = [torch.zeros_like(c) for c in conds]
     for t in sched.timesteps.to(dev):
@@ -120,7 +130,7 @@ def evaluate(n=256):
         if a.raw:  # no VAE: diffusion loss on the poses, and generated samples against the real chunk for the first batches
             noise = torch.randn_like(f); t = torch.randint(0, nsc["num_train_timesteps"], (B,), device=dev); c = conds_of(b, 0.0)
             pred = den(sample=train_sched.add_noise(f, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B)[0]
-            m["diff"] += F.mse_loss(pred, noise).item() * B
+            m["diff"] += F.mse_loss(pred, target_of(f, noise)).item() * B
             if i < 2 * a.batch:
                 for g, r in zip(to_aa(f), to_aa(sample(c, B, a.guidance))):
                     e, hc, hr = head_metrics(g, r); m["joint_err"].append(e); m["head_corr"].append(hc); m["head_ratio"].append(hr)
@@ -170,7 +180,7 @@ for epoch in range(start, a.epochs):
             noise = torch.randn_like(f); t = torch.randint(0, nsc["num_train_timesteps"], (B,), device=dev); c = conds_of(b, a.cond_drop)
             pred = den(sample=train_sched.add_noise(f, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B)[0]
             assert pred.shape == f.shape, pred.shape
-            diff = F.mse_loss(pred, noise); loss = diff
+            diff = F.mse_loss(pred, target_of(f, noise)); loss = diff
             opt.zero_grad(set_to_none=True); loss.backward(); opt.step()
             agg["diff"] += diff.item(); agg["n"] += 1; step += 1
             if step % 100 == 0: print(f"ep {epoch} step {step} diff {diff.item():.4f} {time.time() - t0:.0f}s", flush=True)
