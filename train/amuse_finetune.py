@@ -121,7 +121,8 @@ def sample(conds, B, guidance):
     for t in sched.timesteps.to(dev):
         e_c = den(sample=z, timestep=t, con_hidden=conds[0], emo_hidden=conds[1], sty_hidden=conds[2], lengths=[T] * B)[0]
         e_u = den(sample=z, timestep=t, con_hidden=zero[0], emo_hidden=zero[1], sty_hidden=zero[2], lengths=[T] * B)[0]
-        z = sched.step(e_u + guidance * (e_c - e_u), t, z, eta=model.eta).prev_sample
+        out = sched.step(e_u + guidance * (e_c - e_u), t, z, eta=model.eta); z = out.prev_sample
+    if a.pred == "x0": z = out.pred_original_sample  # the clean prediction, not the last step's sample with its residual noise
     return z if a.raw else decode(z.permute(1, 0, 2), B)
 
 def head_metrics(g, r):  # per-chunk numpy (300,55,3): body joint error, head speed correlation
