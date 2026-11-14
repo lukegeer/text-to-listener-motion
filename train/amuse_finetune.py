@@ -28,6 +28,7 @@ ap.add_argument("--resume", default=""); ap.add_argument("--demo", default="", h
 ap.add_argument("--demo-n", type=int, default=16); ap.add_argument("--seed", type=int, default=0)
 ap.add_argument("--head-weight", type=float, default=1.0, help="weight of the neck and head rotation features in the reconstruction loss")
 ap.add_argument("--vel-weight", type=float, default=0.0, help="weight of the frame-to-frame velocity reconstruction loss")
+ap.add_argument("--raw", action="store_true", help="diffuse the 300 x 333 pose features directly, no VAE (AMUSE's diffusion_only mode)")
 a = ap.parse_args()
 torch.manual_seed(a.seed); np.random.seed(a.seed)
 dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -60,6 +61,9 @@ if a.latent_tokens != vae.latent_size:
     rep = lambda t: t.mean(0, keepdim=True).repeat(N, 1) + 0.02 * torch.randn(N, D, device=t.device)
     vae.global_motion_token = nn.Parameter(torch.cat([rep(mu), rep(lv)])); vae.latent_size = N
 S = vae.latent_size
+if a.raw:  # the denoiser works on the pose sequence itself; new in/out projections, the transformer keeps AMUSE's weights
+    den.diffusion_only = True
+    den.pose_embd = nn.Linear(333, den.latent_dim).to(dev); den.pose_proj = nn.Linear(den.latent_dim, 333).to(dev)
 for p in list(vae.parameters()) + list(den.parameters()): p.requires_grad = True
 
 # ---- data ----
@@ -94,13 +98,13 @@ def decode(z, B):
 @torch.no_grad()
 def sample(conds, B, guidance):
     sched = model.scheduler; sched.set_timesteps(model.num_inference_timesteps)
-    z = torch.randn(B, S, D, device=dev) * sched.init_noise_sigma
+    z = torch.randn((B, T, 333) if a.raw else (B, S, D), device=dev) * sched.init_noise_sigma
     zero = [torch.zeros_like(c) for c in conds]
     for t in sched.timesteps.to(dev):
         e_c = den(sample=z, timestep=t, con_hidden=conds[0], emo_hidden=conds[1], sty_hidden=conds[2], lengths=[T] * B)[0]
         e_u = den(sample=z, timestep=t, con_hidden=zero[0], emo_hidden=zero[1], sty_hidden=zero[2], lengths=[T] * B)[0]
         z = sched.step(e_u + guidance * (e_c - e_u), t, z, eta=model.eta).prev_sample
-    return decode(z.permute(1, 0, 2), B)
+    return z if a.raw else decode(z.permute(1, 0, 2), B)
 
 def head_metrics(g, r):  # per-chunk numpy (300,55,3): body joint error, head speed correlation
     err = np.degrees((R.from_rotvec(g[:, :22].reshape(-1, 3)) * R.from_rotvec(r[:, :22].reshape(-1, 3)).inv()).magnitude()).mean()
@@ -113,6 +117,14 @@ def evaluate(n=256):
     vae.eval(); den.eval(); idx = te_idx[:n]; m = dict(rec=0.0, diff=0.0, joint_err=[], head_corr=[], head_ratio=[])
     for i in range(0, len(idx), a.batch):
         b = idx[i:i + a.batch]; f = feats_of(b); B = len(b)
+        if a.raw:  # no VAE: diffusion loss on the poses, and generated samples against the real chunk for the first batches
+            noise = torch.randn_like(f); t = torch.randint(0, nsc["num_train_timesteps"], (B,), device=dev); c = conds_of(b, 0.0)
+            pred = den(sample=train_sched.add_noise(f, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B)[0]
+            m["diff"] += F.mse_loss(pred, noise).item() * B
+            if i < 2 * a.batch:
+                for g, r in zip(to_aa(f), to_aa(sample(c, B, a.guidance))):
+                    e, hc, hr = head_metrics(g, r); m["joint_err"].append(e); m["head_corr"].append(hc); m["head_ratio"].append(hr)
+            continue
         z, dist = vae.encode(features=f, lengths=[T] * B); rst = decode(dist.loc, B)
         m["rec"] += F.mse_loss(rst, f, reduction="sum").item() / f.numel() * B
         zl = dist.loc.permute(1, 0, 2); noise = torch.randn_like(zl); t = torch.randint(0, nsc["num_train_timesteps"], (B,), device=dev)
@@ -125,14 +137,14 @@ def evaluate(n=256):
     return dict(rec=m["rec"] / len(idx), diff=m["diff"] / len(idx), joint_err=float(np.mean(m["joint_err"])), head_corr=float(np.nanmean(m["head_corr"])), head_ratio=float(np.mean(m["head_ratio"])))
 
 def save(path, epoch):
-    torch.save(dict(vae=vae.state_dict(), denoiser=den.state_dict(), latent_tokens=S, epoch=epoch, args=vars(a)), path)
+    torch.save(dict(vae=vae.state_dict(), denoiser=den.state_dict(), latent_tokens=S, raw=a.raw, epoch=epoch, args=vars(a)), path)
 
 # ---- demo ----
 if a.demo:
     torch.set_grad_enabled(False)
     ck = torch.load(a.demo); vae.load_state_dict(ck["vae"]); den.load_state_dict(ck["denoiser"]); vae.eval(); den.eval()
     idx = te_idx[:a.demo_n]; f = feats_of(idx); B = len(idx)
-    gen = sample(conds_of(idx, 0.0), B, a.guidance); rec = decode(vae.encode(features=f, lengths=[T] * B)[1].loc, B)
+    gen = sample(conds_of(idx, 0.0), B, a.guidance); rec = f if a.raw else decode(vae.encode(features=f, lengths=[T] * B)[1].loc, B)
     for name, arr in (("gt", to_aa(f)), ("rec", to_aa(rec)), ("gen", to_aa(gen))):
         for k, i in enumerate(np.sort(idx)):
             r = rows[i]
@@ -143,7 +155,7 @@ if a.demo:
     sys.exit()
 
 # ---- train ----
-opt = torch.optim.AdamW(list(vae.parameters()) + list(den.parameters()), lr=a.lr)
+opt = torch.optim.AdamW(list(den.parameters()) if a.raw else list(vae.parameters()) + list(den.parameters()), lr=a.lr)
 start = 0
 if a.resume:
     ck = torch.load(a.resume); vae.load_state_dict(ck["vae"]); den.load_state_dict(ck["denoiser"]); start = ck["epoch"] + 1
@@ -154,6 +166,16 @@ for epoch in range(start, a.epochs):
     t0 = time.time(); perm = np.random.permutation(tr_idx); agg = dict(rec=0.0, kl=0.0, diff=0.0, n=0)
     for i in range(0, len(perm) - a.batch + 1, a.batch):
         b = perm[i:i + a.batch]; f = feats_of(b); B = len(b)
+        if a.raw:
+            noise = torch.randn_like(f); t = torch.randint(0, nsc["num_train_timesteps"], (B,), device=dev); c = conds_of(b, a.cond_drop)
+            pred = den(sample=train_sched.add_noise(f, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B)[0]
+            assert pred.shape == f.shape, pred.shape
+            diff = F.mse_loss(pred, noise); loss = diff
+            opt.zero_grad(set_to_none=True); loss.backward(); opt.step()
+            agg["diff"] += diff.item(); agg["n"] += 1; step += 1
+            if step % 100 == 0: print(f"ep {epoch} step {step} diff {diff.item():.4f} {time.time() - t0:.0f}s", flush=True)
+            if a.max_steps and step >= a.max_steps: print(f"{a.max_steps} steps in {time.time() - t0:.1f}s", flush=True); sys.exit()
+            continue
         z, dist = vae.encode(features=f, lengths=[T] * B)
         rst = decode(z, B)
         rec = (F.mse_loss(rst, f, reduction="none") * FW).mean()
