@@ -31,6 +31,7 @@ ap.add_argument("--vel-weight", type=float, default=0.0, help="weight of the fra
 ap.add_argument("--raw", action="store_true", help="diffuse the 300 x 333 pose features directly, no VAE (AMUSE's diffusion_only mode)")
 ap.add_argument("--pred", default="eps", choices=["eps", "x0"], help="denoiser target: the noise (AMUSE) or the clean sample (MDM)")
 ap.add_argument("--fresh-den", action="store_true", help="re-initialize the denoiser instead of starting from AMUSE's weights")
+ap.add_argument("--sine-pe", action="store_true", help="fixed sine position encoding over the frames instead of AMUSE's learned table (random per frame when fresh)")
 a = ap.parse_args()
 torch.manual_seed(a.seed); np.random.seed(a.seed)
 dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -74,6 +75,13 @@ if a.raw:  # the denoiser works on the pose sequence itself; new in/out projecti
 if a.fresh_den:
     for m in den.modules():
         if hasattr(m, "reset_parameters"): m.reset_parameters()
+if a.sine_pe:
+    class SinePE(nn.Module):
+        def __init__(self, d, n=512):
+            super().__init__(); pos = torch.arange(n)[:, None]; div = torch.exp(torch.arange(0, d, 2) * (-np.log(10000.0) / d))
+            pe = torch.zeros(n, 1, d); pe[:, 0, 0::2] = torch.sin(pos * div); pe[:, 0, 1::2] = torch.cos(pos * div); self.register_buffer("pe", pe)
+        def forward(self, x): return x + self.pe[:x.shape[0]]
+    den.query_pos = SinePE(den.latent_dim).to(dev)
 for p in list(vae.parameters()) + list(den.parameters()): p.requires_grad = True
 
 # ---- data ----
