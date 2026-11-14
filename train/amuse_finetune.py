@@ -26,6 +26,8 @@ ap.add_argument("--cond-drop", type=float, default=0.1); ap.add_argument("--max-
 ap.add_argument("--fresh-vae", action="store_true", help="re-initialize the VAE instead of starting from AMUSE's")
 ap.add_argument("--resume", default=""); ap.add_argument("--demo", default="", help="checkpoint to sample from"); ap.add_argument("--guidance", type=float, default=2.5)
 ap.add_argument("--demo-n", type=int, default=16); ap.add_argument("--seed", type=int, default=0)
+ap.add_argument("--head-weight", type=float, default=1.0, help="weight of the neck and head rotation features in the reconstruction loss")
+ap.add_argument("--vel-weight", type=float, default=0.0, help="weight of the frame-to-frame velocity reconstruction loss")
 a = ap.parse_args()
 torch.manual_seed(a.seed); np.random.seed(a.seed)
 dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -71,6 +73,8 @@ tr_idx = np.array([int(r["idx"]) for r in rows if r["split"] == "train" and r["k
 te_idx = np.array([int(r["idx"]) for r in rows if r["split"] == "test" and r["kind"] in kinds and ok[int(r["idx"])]])
 print(f"train chunks {len(tr_idx)}, test chunks {len(te_idx)}, latent tokens {S}, device {dev}", flush=True)
 TRANS = torch.tensor([0.0, 1.28, 0.0], device=dev)
+FW = torch.ones(333, device=dev)
+for j in (12, 15): FW[j * 6:j * 6 + 6] = a.head_weight  # neck, head
 
 def feats_of(idx):  # chunk indices -> (B,300,333) 6D rotations + constant root
     aa = torch.from_numpy(np.ascontiguousarray(poses[np.sort(idx)])).to(dev).float()
@@ -125,6 +129,7 @@ def save(path, epoch):
 
 # ---- demo ----
 if a.demo:
+    torch.set_grad_enabled(False)
     ck = torch.load(a.demo); vae.load_state_dict(ck["vae"]); den.load_state_dict(ck["denoiser"]); vae.eval(); den.eval()
     idx = te_idx[:a.demo_n]; f = feats_of(idx); B = len(idx)
     gen = sample(conds_of(idx, 0.0), B, a.guidance); rec = decode(vae.encode(features=f, lengths=[T] * B)[1].loc, B)
@@ -151,7 +156,8 @@ for epoch in range(start, a.epochs):
         b = perm[i:i + a.batch]; f = feats_of(b); B = len(b)
         z, dist = vae.encode(features=f, lengths=[T] * B)
         rst = decode(z, B)
-        rec = F.mse_loss(rst, f)
+        rec = (F.mse_loss(rst, f, reduction="none") * FW).mean()
+        if a.vel_weight: rec = rec + a.vel_weight * (F.mse_loss(rst[:, 1:] - rst[:, :-1], f[:, 1:] - f[:, :-1], reduction="none") * FW).mean()
         kl = torch.distributions.kl_divergence(dist, torch.distributions.Normal(torch.zeros_like(dist.loc), torch.ones_like(dist.scale))).mean()
         zl = z.detach().permute(1, 0, 2); noise = torch.randn_like(zl); t = torch.randint(0, nsc["num_train_timesteps"], (B,), device=dev)
         c = conds_of(b, a.cond_drop)
