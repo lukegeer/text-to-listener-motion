@@ -180,7 +180,9 @@ for epoch in range(start, a.epochs):
             noise = torch.randn_like(f); t = torch.randint(0, nsc["num_train_timesteps"], (B,), device=dev); c = conds_of(b, a.cond_drop)
             pred = den(sample=train_sched.add_noise(f, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B)[0]
             assert pred.shape == f.shape, pred.shape
-            diff = F.mse_loss(pred, target_of(f, noise)); loss = diff
+            tgt = target_of(f, noise); diff = F.mse_loss(pred, tgt)
+            if a.vel_weight: diff = diff + a.vel_weight * F.mse_loss(pred[:, 1:] - pred[:, :-1], tgt[:, 1:] - tgt[:, :-1])
+            loss = diff
             opt.zero_grad(set_to_none=True); loss.backward(); opt.step()
             agg["diff"] += diff.item(); agg["n"] += 1; step += 1
             if step % 100 == 0: print(f"ep {epoch} step {step} diff {diff.item():.4f} {time.time() - t0:.0f}s", flush=True)
