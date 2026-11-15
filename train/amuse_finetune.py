@@ -33,7 +33,11 @@ ap.add_argument("--pred", default="eps", choices=["eps", "x0"], help="denoiser t
 ap.add_argument("--fresh-den", action="store_true", help="re-initialize the denoiser instead of starting from AMUSE's weights")
 ap.add_argument("--pre-norm", action="store_true", help="pre-norm transformer layers (AMUSE's are post-norm, which collapsed to a constant pose on 300-frame sequences)")
 ap.add_argument("--sine-pe", action="store_true", help="fixed sine position encoding over the frames instead of AMUSE's learned table (random per frame when fresh)")
+ap.add_argument("--arch", default="amuse", choices=["amuse", "wide"], help="wide: our own pre-norm transformer over the frames (implies --raw), AMUSE's audio conditions as prefix tokens")
+ap.add_argument("--width", type=int, default=512); ap.add_argument("--layers", type=int, default=8)
+ap.add_argument("--norm", action="store_true", help="standardize every pose feature with the training mean and std before diffusing (wide default)")
 a = ap.parse_args()
+if a.arch == "wide": a.raw = True; a.norm = True
 torch.manual_seed(a.seed); np.random.seed(a.seed)
 dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
@@ -89,6 +93,24 @@ if a.sine_pe:
             pe = torch.zeros(n, 1, d); pe[:, 0, 0::2] = torch.sin(pos * div); pe[:, 0, 1::2] = torch.cos(pos * div); self.register_buffer("pe", pe)
         def forward(self, x): return x + self.pe[:x.shape[0]]
     den.query_pos = SinePE(den.latent_dim).to(dev)
+if a.arch == "wide":
+    class WideDenoiser(nn.Module):
+        """Plain pre-norm transformer encoder over [time, con, emo, sty] + 300 frame tokens, sine positions, x0 or eps out."""
+        def __init__(s, d, L, heads=8):
+            super().__init__(); s.d = d
+            s.inp = nn.Linear(333, d); s.outp = nn.Linear(d, 333); s.cond = nn.ModuleList([nn.Linear(256, d) for _ in range(3)])
+            s.time = nn.Sequential(nn.Linear(d, d), nn.SiLU(), nn.Linear(d, d))
+            pos = torch.arange(T + 4)[:, None]; div = torch.exp(torch.arange(0, d, 2) * (-np.log(10000.0) / d))
+            pe = torch.zeros(T + 4, d); pe[:, 0::2] = torch.sin(pos * div); pe[:, 1::2] = torch.cos(pos * div); s.register_buffer("pe", pe)
+            s.enc = nn.TransformerEncoder(nn.TransformerEncoderLayer(d, heads, 4 * d, 0.1, "gelu", batch_first=True, norm_first=True), L)
+        def forward(s, sample, timestep, con_hidden, emo_hidden, sty_hidden, lengths=None):
+            B = sample.shape[0]; t = torch.as_tensor(timestep, device=sample.device).expand(B).float()
+            half = s.d // 2; fr = torch.exp(-np.log(10000.0) * torch.arange(half, device=sample.device) / half)
+            te = s.time(torch.cat([torch.sin(t[:, None] * fr), torch.cos(t[:, None] * fr)], -1))[:, None]
+            x = torch.cat([te] + [l(c) for l, c in zip(s.cond, (con_hidden, emo_hidden, sty_hidden))] + [s.inp(sample)], 1) + s.pe
+            return (s.outp(s.enc(x)[:, 4:]),)
+    den = WideDenoiser(a.width, a.layers).to(dev)
+    print(f"wide denoiser: {sum(p.numel() for p in den.parameters()) / 1e6:.1f} M params", flush=True)
 for p in list(vae.parameters()) + list(den.parameters()): p.requires_grad = True
 
 # ---- data ----
@@ -105,16 +127,23 @@ TRANS = torch.tensor([0.0, 1.28, 0.0], device=dev)
 FW = torch.ones(333, device=dev)
 for j in (12, 15): FW[j * 6:j * 6 + 6] = a.head_weight  # neck, head
 
-def feats_of(idx):  # chunk indices -> (B,300,333) 6D rotations + constant root
+def raw_feats_of(idx):  # chunk indices -> (B,300,333) 6D rotations + constant root
     aa = torch.from_numpy(np.ascontiguousarray(poses[np.sort(idx)])).to(dev).float()
     r6 = p3d.matrix_to_rotation_6d(p3d.axis_angle_to_matrix(aa)).reshape(len(idx), T, 330)
     return torch.cat([r6, TRANS.expand(len(idx), T, 3)], -1)
+MU, SD = torch.zeros(333, device=dev), torch.ones(333, device=dev)
+if a.norm:  # per-feature standardization from 2000 training chunks; constant features (root, jaw, eyes) keep std 1
+    fs = torch.cat([raw_feats_of(tr_idx[i:i + 200]) for i in range(0, min(len(tr_idx), 2000), 200)]).reshape(-1, 333)
+    MU, SD = fs.mean(0), fs.std(0); SD = torch.where(SD < 1e-4, torch.ones_like(SD), SD.clamp(min=0.01)); del fs
+    print("norm: median feature std %.4f, head std %.4f" % (SD.median().item(), SD[90:96].mean().item()), flush=True)
+def feats_of(idx): return (raw_feats_of(idx) - MU) / SD
 def conds_of(idx, drop):
     idx = np.sort(idx); c = [torch.from_numpy(af[k][idx]).to(dev)[:, None, :] for k in ("con", "emo", "sty")]
     if drop > 0:
         c = [x * (torch.rand(len(idx), 1, 1, device=dev) >= drop).float() for x in c]
     return c
 def to_aa(f):  # (B,300,333) -> (B,300,55,3) axis-angle numpy
+    f = f * SD + MU
     return p3d.matrix_to_axis_angle(p3d.rotation_6d_to_matrix(f[..., :330].reshape(f.shape[0], T, 55, 6))).cpu().numpy()
 def decode(z, B):
     r = vae.decode(z=z, lengths=[T] * B)
@@ -163,13 +192,13 @@ def evaluate(n=256):
     return dict(rec=m["rec"] / len(idx), diff=m["diff"] / len(idx), joint_err=float(np.mean(m["joint_err"])), head_corr=float(np.nanmean(m["head_corr"])), head_ratio=float(np.mean(m["head_ratio"])))
 
 def save(path, epoch):
-    torch.save(dict(vae=vae.state_dict(), denoiser=den.state_dict(), latent_tokens=S, raw=a.raw, epoch=epoch, args=vars(a)), path)
+    torch.save(dict(vae=vae.state_dict(), denoiser=den.state_dict(), latent_tokens=S, raw=a.raw, epoch=epoch, args=vars(a), mu=MU.cpu(), sd=SD.cpu()), path)
 
 # ---- demo ----
 if a.demo:
     torch.set_grad_enabled(False)
     ck = torch.load(a.demo); vae.load_state_dict(ck["vae"]); den.load_state_dict(ck["denoiser"]); vae.eval(); den.eval()
-    idx = te_idx[:a.demo_n]; f = feats_of(idx); B = len(idx)
+    idx = te_idx[::max(1, len(te_idx) // a.demo_n)][:a.demo_n]; f = feats_of(idx); B = len(idx)  # spread over held-out people
     gen = sample(conds_of(idx, 0.0), B, a.guidance); rec = f if a.raw else decode(vae.encode(features=f, lengths=[T] * B)[1].loc, B)
     for name, arr in (("gt", to_aa(f)), ("rec", to_aa(rec)), ("gen", to_aa(gen))):
         for k, i in enumerate(np.sort(idx)):
