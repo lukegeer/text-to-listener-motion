@@ -36,6 +36,7 @@ ap.add_argument("--sine-pe", action="store_true", help="fixed sine position enco
 ap.add_argument("--arch", default="amuse", choices=["amuse", "wide"], help="wide: our own pre-norm transformer over the frames (implies --raw), AMUSE's audio conditions as prefix tokens")
 ap.add_argument("--width", type=int, default=512); ap.add_argument("--layers", type=int, default=8)
 ap.add_argument("--norm", action="store_true", help="standardize every pose feature with the training mean and std before diffusing (wide default)")
+ap.add_argument("--persona", action="store_true", help="wide only: a learned token per training person and a token from the six persona dials (dials.csv), both dropped like the audio")
 a = ap.parse_args()
 if a.arch == "wide": a.raw = True; a.norm = True
 torch.manual_seed(a.seed); np.random.seed(a.seed)
@@ -93,6 +94,13 @@ if a.sine_pe:
             pe = torch.zeros(n, 1, d); pe[:, 0, 0::2] = torch.sin(pos * div); pe[:, 0, 1::2] = torch.cos(pos * div); self.register_buffer("pe", pe)
         def forward(self, x): return x + self.pe[:x.shape[0]]
     den.query_pos = SinePE(den.latent_dim).to(dev)
+N_PEOPLE, PERSON, DIALS = 0, {}, {}
+if a.persona:  # training people get indices 1..N, held-out people 0; dials standardized across all people, from their own chunks
+    drows = list(csv.DictReader(open(Path(a.ft) / "dials.csv")))
+    tr_people = sorted({r["participant"] for r in csv.DictReader(open(Path(a.ft) / "chunks.csv")) if r["split"] == "train"})
+    PERSON = {p: i + 1 for i, p in enumerate(tr_people)}; N_PEOPLE = len(tr_people)
+    DIALS = {r["participant"]: np.array([float(r["z_" + k]) for k in ("head_speed", "nod_rate", "body_speed", "arm_speed", "stillness", "spine_speed")], np.float32) for r in drows}
+    print(f"persona: {N_PEOPLE} training people, dials for {len(DIALS)}", flush=True)
 if a.arch == "wide":
     class WideDenoiser(nn.Module):
         """Plain pre-norm transformer encoder over [time, con, emo, sty] + 300 frame tokens, sine positions, x0 or eps out."""
@@ -100,15 +108,19 @@ if a.arch == "wide":
             super().__init__(); s.d = d
             s.inp = nn.Linear(333, d); s.outp = nn.Linear(d, 333); s.cond = nn.ModuleList([nn.Linear(256, d) for _ in range(3)])
             s.time = nn.Sequential(nn.Linear(d, d), nn.SiLU(), nn.Linear(d, d))
-            pos = torch.arange(T + 4)[:, None]; div = torch.exp(torch.arange(0, d, 2) * (-np.log(10000.0) / d))
-            pe = torch.zeros(T + 4, d); pe[:, 0::2] = torch.sin(pos * div); pe[:, 1::2] = torch.cos(pos * div); s.register_buffer("pe", pe)
+            s.np = 4 + 2 * a.persona
+            if a.persona: s.person = nn.Embedding(N_PEOPLE + 1, d); s.dials = nn.Linear(6, d)  # person index 0 = unknown or dropped
+            pos = torch.arange(T + s.np)[:, None]; div = torch.exp(torch.arange(0, d, 2) * (-np.log(10000.0) / d))
+            pe = torch.zeros(T + s.np, d); pe[:, 0::2] = torch.sin(pos * div); pe[:, 1::2] = torch.cos(pos * div); s.register_buffer("pe", pe)
             s.enc = nn.TransformerEncoder(nn.TransformerEncoderLayer(d, heads, 4 * d, 0.1, "gelu", batch_first=True, norm_first=True), L)
-        def forward(s, sample, timestep, con_hidden, emo_hidden, sty_hidden, lengths=None):
+        def forward(s, sample, timestep, con_hidden, emo_hidden, sty_hidden, lengths=None, person=None, dials=None):
             B = sample.shape[0]; t = torch.as_tensor(timestep, device=sample.device).expand(B).float()
             half = s.d // 2; fr = torch.exp(-np.log(10000.0) * torch.arange(half, device=sample.device) / half)
             te = s.time(torch.cat([torch.sin(t[:, None] * fr), torch.cos(t[:, None] * fr)], -1))[:, None]
-            x = torch.cat([te] + [l(c) for l, c in zip(s.cond, (con_hidden, emo_hidden, sty_hidden))] + [s.inp(sample)], 1) + s.pe
-            return (s.outp(s.enc(x)[:, 4:]),)
+            toks = [te] + [l(c) for l, c in zip(s.cond, (con_hidden, emo_hidden, sty_hidden))]
+            if a.persona: toks += [s.person(person)[:, None], s.dials(dials)[:, None]]
+            x = torch.cat(toks + [s.inp(sample)], 1) + s.pe
+            return (s.outp(s.enc(x)[:, s.np:]),)
     den = WideDenoiser(a.width, a.layers).to(dev)
     print(f"wide denoiser: {sum(p.numel() for p in den.parameters()) / 1e6:.1f} M params", flush=True)
 for p in list(vae.parameters()) + list(den.parameters()): p.requires_grad = True
@@ -139,9 +151,14 @@ if a.norm:  # per-feature standardization from 2000 training chunks; constant fe
 def feats_of(idx): return (raw_feats_of(idx) - MU) / SD
 def conds_of(idx, drop):
     idx = np.sort(idx); c = [torch.from_numpy(af[k][idx]).to(dev)[:, None, :] for k in ("con", "emo", "sty")]
+    if a.persona:
+        c.append(torch.tensor([PERSON.get(rows[i]["participant"], 0) for i in idx], device=dev))
+        c.append(torch.from_numpy(np.stack([DIALS.get(rows[i]["participant"], np.zeros(6, np.float32)) for i in idx])).to(dev))
     if drop > 0:
-        c = [x * (torch.rand(len(idx), 1, 1, device=dev) >= drop).float() for x in c]
+        keep = lambda shape: (torch.rand(shape, device=dev) >= drop).float()
+        c = [x * keep((len(idx), 1, 1)) for x in c[:3]] + ([c[3] * keep((len(idx),)).long(), c[4] * keep((len(idx), 1))] if a.persona else [])
     return c
+def kw(c): return dict(person=c[3], dials=c[4]) if a.persona else {}
 def to_aa(f):  # (B,300,333) -> (B,300,55,3) axis-angle numpy
     f = f * SD + MU
     return p3d.matrix_to_axis_angle(p3d.rotation_6d_to_matrix(f[..., :330].reshape(f.shape[0], T, 55, 6))).cpu().numpy()
@@ -155,8 +172,8 @@ def sample(conds, B, guidance):
     z = torch.randn((B, T, 333) if a.raw else (B, S, D), device=dev) * sched.init_noise_sigma
     zero = [torch.zeros_like(c) for c in conds]
     for t in sched.timesteps.to(dev):
-        e_c = den(sample=z, timestep=t, con_hidden=conds[0], emo_hidden=conds[1], sty_hidden=conds[2], lengths=[T] * B)[0]
-        e_u = den(sample=z, timestep=t, con_hidden=zero[0], emo_hidden=zero[1], sty_hidden=zero[2], lengths=[T] * B)[0]
+        e_c = den(sample=z, timestep=t, con_hidden=conds[0], emo_hidden=conds[1], sty_hidden=conds[2], lengths=[T] * B, **kw(conds))[0]
+        e_u = den(sample=z, timestep=t, con_hidden=zero[0], emo_hidden=zero[1], sty_hidden=zero[2], lengths=[T] * B, **kw(zero))[0]
         out = sched.step(e_u + guidance * (e_c - e_u), t, z, eta=model.eta); z = out.prev_sample
     if a.pred == "x0": z = out.pred_original_sample  # the clean prediction, not the last step's sample with its residual noise
     return z if a.raw else decode(z.permute(1, 0, 2), B)
@@ -174,7 +191,7 @@ def evaluate(n=256):
         b = idx[i:i + a.batch]; f = feats_of(b); B = len(b)
         if a.raw:  # no VAE: diffusion loss on the poses, and generated samples against the real chunk for the first batches
             noise = torch.randn_like(f); t = torch.randint(0, nsc["num_train_timesteps"], (B,), device=dev); c = conds_of(b, 0.0)
-            pred = den(sample=train_sched.add_noise(f, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B)[0]
+            pred = den(sample=train_sched.add_noise(f, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B, **kw(c))[0]
             m["diff"] += F.mse_loss(pred, target_of(f, noise)).item() * B
             if i < 2 * a.batch:
                 for g, r in zip(to_aa(f), to_aa(sample(c, B, a.guidance))):
@@ -192,7 +209,7 @@ def evaluate(n=256):
     return dict(rec=m["rec"] / len(idx), diff=m["diff"] / len(idx), joint_err=float(np.mean(m["joint_err"])), head_corr=float(np.nanmean(m["head_corr"])), head_ratio=float(np.mean(m["head_ratio"])))
 
 def save(path, epoch):
-    torch.save(dict(vae=vae.state_dict(), denoiser=den.state_dict(), latent_tokens=S, raw=a.raw, epoch=epoch, args=vars(a), mu=MU.cpu(), sd=SD.cpu()), path)
+    torch.save(dict(vae=vae.state_dict(), denoiser=den.state_dict(), latent_tokens=S, raw=a.raw, epoch=epoch, args=vars(a), mu=MU.cpu(), sd=SD.cpu(), person=PERSON), path)
 
 # ---- demo ----
 if a.demo:
@@ -213,7 +230,9 @@ if a.demo:
 opt = torch.optim.AdamW(list(den.parameters()) if a.raw else list(vae.parameters()) + list(den.parameters()), lr=a.lr)
 start = 0
 if a.resume:
-    ck = torch.load(a.resume); vae.load_state_dict(ck["vae"]); den.load_state_dict(ck["denoiser"]); start = ck["epoch"] + 1
+    ck = torch.load(a.resume); vae.load_state_dict(ck["vae"]); start = ck["epoch"] + 1
+    sd_ = {k: v for k, v in ck["denoiser"].items() if k != "pe"}; miss = den.load_state_dict(sd_, strict=False).missing_keys
+    if miss: print("resume: new modules", sorted({k.split(".")[0] for k in miss}), flush=True)
 log = open(out / "log.jsonl", "a")
 print("before:", json.dumps(evaluate()), flush=True)
 step = 0
@@ -223,7 +242,7 @@ for epoch in range(start, a.epochs):
         b = perm[i:i + a.batch]; f = feats_of(b); B = len(b)
         if a.raw:
             noise = torch.randn_like(f); t = torch.randint(0, nsc["num_train_timesteps"], (B,), device=dev); c = conds_of(b, a.cond_drop)
-            pred = den(sample=train_sched.add_noise(f, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B)[0]
+            pred = den(sample=train_sched.add_noise(f, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B, **kw(c))[0]
             assert pred.shape == f.shape, pred.shape
             tgt = target_of(f, noise); diff = F.mse_loss(pred, tgt)
             if a.vel_weight: diff = diff + a.vel_weight * F.mse_loss(pred[:, 1:] - pred[:, :-1], tgt[:, 1:] - tgt[:, :-1])
