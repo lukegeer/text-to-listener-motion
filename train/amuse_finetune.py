@@ -37,6 +37,7 @@ ap.add_argument("--arch", default="amuse", choices=["amuse", "wide"], help="wide
 ap.add_argument("--width", type=int, default=512); ap.add_argument("--layers", type=int, default=8)
 ap.add_argument("--norm", action="store_true", help="standardize every pose feature with the training mean and std before diffusing (wide default)")
 ap.add_argument("--persona", action="store_true", help="wide only: a learned token per training person and a token from the six persona dials (dials.csv), both dropped like the audio")
+ap.add_argument("--persona-mode", default="both", choices=["both", "dials"], help="dials: no person token, so the dials are the only way to tell people apart")
 a = ap.parse_args()
 if a.arch == "wide": a.raw = True; a.norm = True
 torch.manual_seed(a.seed); np.random.seed(a.seed)
@@ -108,8 +109,9 @@ if a.arch == "wide":
             super().__init__(); s.d = d
             s.inp = nn.Linear(333, d); s.outp = nn.Linear(d, 333); s.cond = nn.ModuleList([nn.Linear(256, d) for _ in range(3)])
             s.time = nn.Sequential(nn.Linear(d, d), nn.SiLU(), nn.Linear(d, d))
-            s.np = 4 + 2 * a.persona
-            if a.persona: s.person = nn.Embedding(N_PEOPLE + 1, d); s.dials = nn.Linear(6, d)  # person index 0 = unknown or dropped
+            s.both = a.persona and a.persona_mode == "both"; s.np = 4 + a.persona + s.both
+            if a.persona: s.dials = nn.Linear(6, d)
+            if s.both: s.person = nn.Embedding(N_PEOPLE + 1, d)  # person index 0 = unknown or dropped
             pos = torch.arange(T + s.np)[:, None]; div = torch.exp(torch.arange(0, d, 2) * (-np.log(10000.0) / d))
             pe = torch.zeros(T + s.np, d); pe[:, 0::2] = torch.sin(pos * div); pe[:, 1::2] = torch.cos(pos * div); s.register_buffer("pe", pe)
             s.enc = nn.TransformerEncoder(nn.TransformerEncoderLayer(d, heads, 4 * d, 0.1, "gelu", batch_first=True, norm_first=True), L)
@@ -118,7 +120,8 @@ if a.arch == "wide":
             half = s.d // 2; fr = torch.exp(-np.log(10000.0) * torch.arange(half, device=sample.device) / half)
             te = s.time(torch.cat([torch.sin(t[:, None] * fr), torch.cos(t[:, None] * fr)], -1))[:, None]
             toks = [te] + [l(c) for l, c in zip(s.cond, (con_hidden, emo_hidden, sty_hidden))]
-            if a.persona: toks += [s.person(person)[:, None], s.dials(dials)[:, None]]
+            if s.both: toks.append(s.person(person)[:, None])
+            if a.persona: toks.append(s.dials(dials)[:, None])
             x = torch.cat(toks + [s.inp(sample)], 1) + s.pe
             return (s.outp(s.enc(x)[:, s.np:]),)
     den = WideDenoiser(a.width, a.layers).to(dev)
