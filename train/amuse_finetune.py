@@ -42,6 +42,7 @@ ap.add_argument("--frame-audio", action="store_true", help="wide only: add the p
 ap.add_argument("--text", action="store_true", help="wide only: a token from the sentence embedding of the chunk's behavior description (text_feats.npy), dropped like the other conditions")
 ap.add_argument("--steps", type=int, default=0, help="sampling steps (0 = AMUSE's 50)"); ap.add_argument("--eta", type=float, default=-1, help="DDIM eta (negative = AMUSE's)")
 ap.add_argument("--final", default="x0", choices=["x0", "sample"], help="x0: return the clean prediction of the last step (a conditional mean); sample: the last sample itself")
+ap.add_argument("--still-weight", type=float, default=1, help="loss weight on frames whose target body speed is under 0.1 deg per frame (the listen_score stillness rule); 1 = off")
 ap.add_argument("--min-snr", type=float, default=0, help="min-SNR loss weighting: per-step weight min(SNR, gamma) for x0 prediction (eps: divided by SNR); 0 = plain")
 ap.add_argument("--frames", type=int, default=300, help="frames per chunk (300 for the 10 s listener chunks, 120 for the 4 s behavior windows)")
 a = ap.parse_args()
@@ -164,6 +165,10 @@ if a.norm:  # per-feature standardization from 2000 training chunks; constant fe
     MU, SD = fs.mean(0), fs.std(0); SD = torch.where(SD < 1e-4, torch.ones_like(SD), SD.clamp(min=0.01)); del fs
     print("norm: median feature std %.4f, head std %.4f" % (SD.median().item(), SD[90:96].mean().item()), flush=True)
 def feats_of(idx): return (raw_feats_of(idx) - MU) / SD
+def still_mask(idx):  # (B,T) frames whose target body speed (joints 1-21 mean geodesic angle per frame) is under 0.1 deg, as in listen_score
+    m = p3d.axis_angle_to_matrix(torch.from_numpy(np.ascontiguousarray(poses[np.sort(idx)][:, :, 1:22])).to(dev).float())
+    rel = m[:, 1:] @ m[:, :-1].transpose(-1, -2); ang = torch.rad2deg(torch.acos(((rel.diagonal(dim1=-2, dim2=-1).sum(-1) - 1) / 2).clamp(-1, 1)))
+    s = ang.mean(-1); return torch.cat([s[:, :1], s], 1) < 0.1
 def conds_of(idx, drop):
     idx = np.sort(idx); c = [torch.from_numpy(af[k][idx]).to(dev)[:, None, :] if af is not None else torch.zeros(len(idx), 1, 256, device=dev) for k in ("con", "emo", "sty")]
     c.append(torch.tensor([PERSON.get(rows[i]["participant"], 0) for i in idx], device=dev))
@@ -261,9 +266,13 @@ for epoch in range(start, a.epochs):
             pred = den(sample=train_sched.add_noise(f, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B, **kw(c))[0]
             assert pred.shape == f.shape, pred.shape
             tgt = target_of(f, noise); diff = F.mse_loss(pred, tgt)
-            if a.min_snr > 0:
-                snr = (train_sched.alphas_cumprod.to(dev)[t] / (1 - train_sched.alphas_cumprod.to(dev)[t])); w = snr.clamp(max=a.min_snr) / (snr if a.pred == "eps" else 1)
-                diff = (F.mse_loss(pred, tgt, reduction="none").mean((1, 2)) * w).mean()
+            if a.min_snr > 0 or a.still_weight != 1:
+                e = F.mse_loss(pred, tgt, reduction="none").mean(-1)  # (B,T)
+                if a.still_weight != 1: e = e * (1 + (a.still_weight - 1) * still_mask(b).float())
+                e = e.mean(1)
+                if a.min_snr > 0:
+                    snr = (train_sched.alphas_cumprod.to(dev)[t] / (1 - train_sched.alphas_cumprod.to(dev)[t])); e = e * snr.clamp(max=a.min_snr) / (snr if a.pred == "eps" else 1)
+                diff = e.mean()
             if a.vel_weight: diff = diff + a.vel_weight * F.mse_loss(pred[:, 1:] - pred[:, :-1], tgt[:, 1:] - tgt[:, :-1])
             loss = diff
             opt.zero_grad(set_to_none=True); loss.backward(); opt.step()
