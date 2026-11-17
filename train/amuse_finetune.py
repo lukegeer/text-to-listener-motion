@@ -40,6 +40,8 @@ ap.add_argument("--persona", action="store_true", help="wide only: a learned tok
 ap.add_argument("--persona-mode", default="both", choices=["both", "dials"], help="dials: no person token, so the dials are the only way to tell people apart")
 ap.add_argument("--frame-audio", action="store_true", help="wide only: add the per-frame wav2vec feature (frame_audio.npy) to every frame token, dropped like the other conditions")
 ap.add_argument("--text", action="store_true", help="wide only: a token from the sentence embedding of the chunk's behavior description (text_feats.npy), dropped like the other conditions")
+ap.add_argument("--steps", type=int, default=0, help="sampling steps (0 = AMUSE's 50)"); ap.add_argument("--eta", type=float, default=-1, help="DDIM eta (negative = AMUSE's)")
+ap.add_argument("--final", default="x0", choices=["x0", "sample"], help="x0: return the clean prediction of the last step (a conditional mean); sample: the last sample itself")
 ap.add_argument("--frames", type=int, default=300, help="frames per chunk (300 for the 10 s listener chunks, 120 for the 4 s behavior windows)")
 a = ap.parse_args()
 if a.arch == "wide": a.raw = True; a.norm = True
@@ -181,14 +183,14 @@ def decode(z, B):
 
 @torch.no_grad()
 def sample(conds, B, guidance):
-    sched = ddim; sched.set_timesteps(model.num_inference_timesteps)
+    sched = ddim; sched.set_timesteps(a.steps or model.num_inference_timesteps)
     z = torch.randn((B, T, 333) if a.raw else (B, S, D), device=dev) * sched.init_noise_sigma
     zero = [torch.zeros_like(c) for c in conds]
     for t in sched.timesteps.to(dev):
         e_c = den(sample=z, timestep=t, con_hidden=conds[0], emo_hidden=conds[1], sty_hidden=conds[2], lengths=[T] * B, **kw(conds))[0]
         e_u = den(sample=z, timestep=t, con_hidden=zero[0], emo_hidden=zero[1], sty_hidden=zero[2], lengths=[T] * B, **kw(zero))[0]
-        out = sched.step(e_u + guidance * (e_c - e_u), t, z, eta=model.eta); z = out.prev_sample
-    if a.pred == "x0": z = out.pred_original_sample  # the clean prediction, not the last step's sample with its residual noise
+        out = sched.step(e_u + guidance * (e_c - e_u), t, z, eta=model.eta if a.eta < 0 else a.eta); z = out.prev_sample
+    if a.pred == "x0" and a.final == "x0": z = out.pred_original_sample  # the clean prediction, not the last step's sample with its residual noise
     return z if a.raw else decode(z.permute(1, 0, 2), B)
 
 def head_metrics(g, r):  # per-chunk numpy (300,55,3): body joint error, head speed correlation
