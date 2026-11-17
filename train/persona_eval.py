@@ -3,13 +3,14 @@ their dials (no person token, they were never seen), measure the six dials on th
 people with the dials measured on their real motion. Then a sweep: 16 held-out chunks, one dial at -2, 0, +2 std, the
 others at the person's values; does the realized dial move with the commanded one? Writes a json.
     python persona_eval.py <checkpoint> <persona|plain> <out.json>      # from hf/amuse-lpdm in the amuse env"""
-import sys, json, numpy as np, torch
+import os, sys, json, numpy as np, torch
 from pathlib import Path
 from scipy.spatial.transform import Rotation as R
 from scipy.signal import butter, sosfiltfilt, find_peaks
 H = Path.home(); ckpt, mode, out_json = sys.argv[1], sys.argv[2], sys.argv[3]; pmode = sys.argv[4] if len(sys.argv) > 4 else "both"
 sys.argv = [sys.argv[0], "--audio-root", str(H / "backbone/demo_models/amuse/hf/amuse-audio"), "--ft", str(H / "backbone/amuse_ft"),
             "--out", str(H / "backbone/amuse_ft/persona_eval"), "--arch", "wide", "--pred", "x0", "--demo", ckpt, "--demo-n", "0", "--batch", "16"] + (["--persona", "--persona-mode", pmode] if mode == "persona" else [])
+sys.argv += os.environ.get("AMUSE_EXTRA", "").split()  # extra trainer flags, e.g. --frame-audio
 src = open(Path(__file__).resolve().parent / "amuse_finetune.py").read().split("# ---- demo ----")[0]
 exec(compile(src, "amuse_finetune_head", "exec"))
 torch.set_grad_enabled(False); torch.manual_seed(0)

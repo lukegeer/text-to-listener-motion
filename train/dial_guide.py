@@ -1,13 +1,14 @@
 """Dial sweep with guidance on the dials alone: the unconditional pass keeps the audio and person token and only zeroes the
 dials, so the guidance scale amplifies what the dials token does. 16 held-out chunks, dial at -2 / +2 std, scales 2.5 and 6.
     python dial_guide.py <checkpoint>      # from hf/amuse-lpdm in the amuse env"""
-import sys, numpy as np, torch
+import os, sys, numpy as np, torch
 from scipy.spatial.transform import Rotation as R
 from scipy.signal import butter, sosfiltfilt, find_peaks
 from pathlib import Path
 H = Path.home(); ckpt = sys.argv[1]; pmode = sys.argv[2] if len(sys.argv) > 2 else "both"
 sys.argv = [sys.argv[0], "--audio-root", str(H / "backbone/demo_models/amuse/hf/amuse-audio"), "--ft", str(H / "backbone/amuse_ft"),
             "--out", str(H / "backbone/amuse_ft/persona_eval"), "--arch", "wide", "--pred", "x0", "--demo", ckpt, "--demo-n", "0", "--batch", "16", "--persona", "--persona-mode", pmode]
+sys.argv += os.environ.get("AMUSE_EXTRA", "").split()  # extra trainer flags, e.g. --frame-audio
 src = open(Path(__file__).resolve().parent / "amuse_finetune.py").read().split("# ---- demo ----")[0]
 exec(compile(src, "amuse_finetune_head", "exec"))
 ev = open(Path(__file__).resolve().parent / "persona_eval.py").read()
