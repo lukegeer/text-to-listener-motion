@@ -42,6 +42,7 @@ ap.add_argument("--frame-audio", action="store_true", help="wide only: add the p
 ap.add_argument("--text", action="store_true", help="wide only: a token from the sentence embedding of the chunk's behavior description (text_feats.npy), dropped like the other conditions")
 ap.add_argument("--steps", type=int, default=0, help="sampling steps (0 = AMUSE's 50)"); ap.add_argument("--eta", type=float, default=-1, help="DDIM eta (negative = AMUSE's)")
 ap.add_argument("--final", default="x0", choices=["x0", "sample"], help="x0: return the clean prediction of the last step (a conditional mean); sample: the last sample itself")
+ap.add_argument("--cond-frames", action="store_true", help="wide: add the summed time and condition tokens to every frame token as well as keeping them as prefix tokens")
 ap.add_argument("--still-weight", type=float, default=1, help="loss weight on frames whose target body speed is under 0.1 deg per frame (the listen_score stillness rule); 1 = off")
 ap.add_argument("--min-snr", type=float, default=0, help="min-SNR loss weighting: per-step weight min(SNR, gamma) for x0 prediction (eps: divided by SNR); 0 = plain")
 ap.add_argument("--frames", type=int, default=300, help="frames per chunk (300 for the 10 s listener chunks, 120 for the 4 s behavior windows)")
@@ -133,6 +134,7 @@ if a.arch == "wide":
             if a.persona: toks.append(s.dials(dials)[:, None])
             if a.text: toks.append(s.text(text)[:, None])
             fr_tok = s.inp(sample) + (s.aud(frame_audio) if a.frame_audio else 0)
+            if a.cond_frames: fr_tok = fr_tok + torch.stack(toks, 0).sum(0)
             x = torch.cat(toks + [fr_tok], 1) + s.pe
             return (s.outp(s.enc(x)[:, s.np:]),)
     den = WideDenoiser(a.width, a.layers).to(dev)
