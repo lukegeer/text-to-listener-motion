@@ -45,6 +45,8 @@ ap.add_argument("--final", default="x0", choices=["x0", "sample"], help="x0: ret
 ap.add_argument("--cond-frames", action="store_true", help="wide: add the summed time and condition tokens to every frame token as well as keeping them as prefix tokens")
 ap.add_argument("--cross-attn", action="store_true", help="wide: frame tokens self-attend among themselves and cross-attend to the time and condition tokens in every layer (decoder layers)")
 ap.add_argument("--ema", type=float, default=0, help="keep an exponential moving average of the denoiser weights (decay, e.g. 0.999) and save that as the checkpoint; 0 = off")
+ap.add_argument("--w-head", type=float, default=1, help="loss weight on the neck and head joints (12, 15) in the 6D feature layout")
+ap.add_argument("--w-legs", type=float, default=1, help="loss weight on the leg joints (1, 2, 4, 5, 7, 8, 10, 11)")
 ap.add_argument("--still-weight", type=float, default=1, help="loss weight on frames whose target body speed is under 0.1 deg per frame (the listen_score stillness rule); 1 = off")
 ap.add_argument("--min-snr", type=float, default=0, help="min-SNR loss weighting: per-step weight min(SNR, gamma) for x0 prediction (eps: divided by SNR); 0 = plain")
 ap.add_argument("--frames", type=int, default=300, help="frames per chunk (300 for the 10 s listener chunks, 120 for the 4 s behavior windows)")
@@ -171,6 +173,10 @@ if a.norm:  # per-feature standardization from 2000 training chunks; constant fe
     MU, SD = fs.mean(0), fs.std(0); SD = torch.where(SD < 1e-4, torch.ones_like(SD), SD.clamp(min=0.01)); del fs
     print("norm: median feature std %.4f, head std %.4f" % (SD.median().item(), SD[90:96].mean().item()), flush=True)
 def feats_of(idx): return (raw_feats_of(idx) - MU) / SD
+PW = torch.ones(333, device=dev)
+for js, w in (((12, 15), a.w_head), ((1, 2, 4, 5, 7, 8, 10, 11), a.w_legs)):
+    for j in js: PW[6 * j:6 * j + 6] = w
+PART = a.w_head != 1 or a.w_legs != 1
 def still_mask(idx):  # (B,T) frames whose target body speed (joints 1-21 mean geodesic angle per frame) is under 0.1 deg, as in listen_score
     m = p3d.axis_angle_to_matrix(torch.from_numpy(np.ascontiguousarray(poses[np.sort(idx)][:, :, 1:22])).to(dev).float())
     rel = m[:, 1:] @ m[:, :-1].transpose(-1, -2); ang = torch.rad2deg(torch.acos(((rel.diagonal(dim1=-2, dim2=-1).sum(-1) - 1) / 2).clamp(-1, 1)))
@@ -275,8 +281,8 @@ for epoch in range(start, a.epochs):
             pred = den(sample=train_sched.add_noise(f, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B, **kw(c))[0]
             assert pred.shape == f.shape, pred.shape
             tgt = target_of(f, noise); diff = F.mse_loss(pred, tgt)
-            if a.min_snr > 0 or a.still_weight != 1:
-                e = F.mse_loss(pred, tgt, reduction="none").mean(-1)  # (B,T)
+            if a.min_snr > 0 or a.still_weight != 1 or PART:
+                e = (F.mse_loss(pred, tgt, reduction="none") * PW).mean(-1)  # (B,T), per-feature part weights
                 if a.still_weight != 1: e = e * (1 + (a.still_weight - 1) * still_mask(b).float())
                 e = e.mean(1)
                 if a.min_snr > 0:
