@@ -60,3 +60,16 @@ python amuse_finetune.py --audio-root <amuse-audio> --ft ~/backbone/amuse_ft --o
 python amuse_finetune.py ... --out runs/persona_dials --arch wide --persona --persona-mode dials --pred x0 --epochs 300 --batch 16 --resume runs/wide/epoch159.pt
 python persona_eval.py runs/persona_dials/epoch289.pt persona out.json dials; python dial_guide.py runs/persona_dials/epoch289.pt dials
 ```
+
+### Frame-level audio and the conditioning check (2026-11-16)
+
+`--frame-audio` adds wav2vec2 (base, layer 6) partner audio at 50 Hz to every frame token (`amuse_frame_audio.py` writes frame_audio.npy). Resumed from the dials-only weights for 140 epochs: nod rate 0.04 per 10 s (real 0.46), dial correlations head 0.33, nod 0.08, body 0.49, arm 0.28, stillness 0.57, spine 0.27. The diagnostic (`fa_use.py` on the GPU machine): held-out denoising loss at t = 100, 400 and 800 is identical to the third decimal with the full conditions, zeroed frame audio, shuffled frame audio, zeroed AMUSE audio and zeroed dials. The model ignores all of its conditions and learns generic listener motion; the persona effects are a faint lean that guidance amplifies.
+
+### Text-conditioned behavior diffuser (2026-11-17)
+
+diffuse on the Seamless 3P-V sentences ("The participant raised their right hand over their head and stood still.") instead of audio. `amuse_text_windows.py` cuts a 4 s window (120 frames) centered on each annotated moment, every frame tracked: 4,566 windows (3,638 train / 928 test by people, 193 people, 247 of them the face-only "still" rows). `amuse_text_feats.py` embeds each sentence with MiniLM (384-d). `--text --frames 120 --kinds annotated,still` trains the wide denoiser with a text token plus the dials token (zeros for the 91 people without listener dials), resumed from the wide listener epoch 160, batch 32, 6 s per epoch. Watcher `run_text.sh`, checks `text_eval.py` via `eval_text_when_done.sh` (held-out loss with real, no, shuffled sentence; behavior measures on generated clips with and without each category, real beside generated), log in `~/backbone/amuse_ft/persona_eval/text_eval.log`.
+
+```
+python amuse_finetune.py --audio-root <amuse-audio> --ft ~/backbone/amuse_text --out runs/text --arch wide --persona --persona-mode dials --text --frames 120 --kinds annotated,still --pred x0 --epochs 560 --batch 32 --resume runs/wide/epoch159.pt
+AMUSE_CKPT=runs/text/epochNNN.pt python text_eval.py
+```

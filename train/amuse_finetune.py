@@ -39,6 +39,8 @@ ap.add_argument("--norm", action="store_true", help="standardize every pose feat
 ap.add_argument("--persona", action="store_true", help="wide only: a learned token per training person and a token from the six persona dials (dials.csv), both dropped like the audio")
 ap.add_argument("--persona-mode", default="both", choices=["both", "dials"], help="dials: no person token, so the dials are the only way to tell people apart")
 ap.add_argument("--frame-audio", action="store_true", help="wide only: add the per-frame wav2vec feature (frame_audio.npy) to every frame token, dropped like the other conditions")
+ap.add_argument("--text", action="store_true", help="wide only: a token from the sentence embedding of the chunk's behavior description (text_feats.npy), dropped like the other conditions")
+ap.add_argument("--frames", type=int, default=300, help="frames per chunk (300 for the 10 s listener chunks, 120 for the 4 s behavior windows)")
 a = ap.parse_args()
 if a.arch == "wide": a.raw = True; a.norm = True
 torch.manual_seed(a.seed); np.random.seed(a.seed)
@@ -67,7 +69,7 @@ ddim = diffusers.DDIMScheduler(num_train_timesteps=sc["num_train_timesteps"], be
                                set_alpha_to_one=sc["set_alpha_to_one"], steps_offset=sc["steps_offset"], prediction_type=PT)
 def target_of(f, noise): return noise if a.pred == "eps" else f
 LAM_KL = model.ldm_cfg["losses"]["LAMBDA_KL"]
-T, D = 300, 128
+T, D = a.frames, 128
 
 if a.fresh_vae:
     for m in vae.modules():
@@ -110,20 +112,22 @@ if a.arch == "wide":
             super().__init__(); s.d = d
             s.inp = nn.Linear(333, d); s.outp = nn.Linear(d, 333); s.cond = nn.ModuleList([nn.Linear(256, d) for _ in range(3)])
             s.time = nn.Sequential(nn.Linear(d, d), nn.SiLU(), nn.Linear(d, d))
-            s.both = a.persona and a.persona_mode == "both"; s.np = 4 + a.persona + s.both
+            s.both = a.persona and a.persona_mode == "both"; s.np = 4 + a.persona + s.both + a.text
+            if a.text: s.text = nn.Linear(384, d)
             if a.persona: s.dials = nn.Linear(6, d)
             if a.frame_audio: s.aud = nn.Sequential(nn.LayerNorm(768), nn.Linear(768, d))
             if s.both: s.person = nn.Embedding(N_PEOPLE + 1, d)  # person index 0 = unknown or dropped
             pos = torch.arange(T + s.np)[:, None]; div = torch.exp(torch.arange(0, d, 2) * (-np.log(10000.0) / d))
             pe = torch.zeros(T + s.np, d); pe[:, 0::2] = torch.sin(pos * div); pe[:, 1::2] = torch.cos(pos * div); s.register_buffer("pe", pe)
             s.enc = nn.TransformerEncoder(nn.TransformerEncoderLayer(d, heads, 4 * d, 0.1, "gelu", batch_first=True, norm_first=True), L)
-        def forward(s, sample, timestep, con_hidden, emo_hidden, sty_hidden, lengths=None, person=None, dials=None, frame_audio=None):
+        def forward(s, sample, timestep, con_hidden, emo_hidden, sty_hidden, lengths=None, person=None, dials=None, frame_audio=None, text=None):
             B = sample.shape[0]; t = torch.as_tensor(timestep, device=sample.device).expand(B).float()
             half = s.d // 2; fr = torch.exp(-np.log(10000.0) * torch.arange(half, device=sample.device) / half)
             te = s.time(torch.cat([torch.sin(t[:, None] * fr), torch.cos(t[:, None] * fr)], -1))[:, None]
             toks = [te] + [l(c) for l, c in zip(s.cond, (con_hidden, emo_hidden, sty_hidden))]
             if s.both: toks.append(s.person(person)[:, None])
             if a.persona: toks.append(s.dials(dials)[:, None])
+            if a.text: toks.append(s.text(text)[:, None])
             fr_tok = s.inp(sample) + (s.aud(frame_audio) if a.frame_audio else 0)
             x = torch.cat(toks + [fr_tok], 1) + s.pe
             return (s.outp(s.enc(x)[:, s.np:]),)
@@ -135,10 +139,11 @@ for p in list(vae.parameters()) + list(den.parameters()): p.requires_grad = True
 ft = Path(a.ft)
 rows = list(csv.DictReader(open(ft / "chunks.csv")))
 poses = np.load(ft / "chunks_poses.npy", mmap_mode="r")
-af = np.load(ft / "audio_feats.npz")
+af = np.load(ft / "audio_feats.npz") if (ft / "audio_feats.npz").exists() else None  # the behavior windows have no partner audio
 FA = np.load(ft / "frame_audio.npy", mmap_mode="r") if a.frame_audio else None
+TX = np.load(ft / "text_feats.npy") if a.text else None
 kinds = set(a.kinds.split(","))
-ok = af["has_audio"]
+ok = af["has_audio"] if af is not None else np.ones(len(rows), bool)
 tr_idx = np.array([int(r["idx"]) for r in rows if r["split"] == "train" and r["kind"] in kinds and ok[int(r["idx"])]])
 te_idx = np.array([int(r["idx"]) for r in rows if r["split"] == "test" and r["kind"] in kinds and ok[int(r["idx"])]])
 print(f"train chunks {len(tr_idx)}, test chunks {len(te_idx)}, latent tokens {S}, device {dev}", flush=True)
@@ -157,15 +162,16 @@ if a.norm:  # per-feature standardization from 2000 training chunks; constant fe
     print("norm: median feature std %.4f, head std %.4f" % (SD.median().item(), SD[90:96].mean().item()), flush=True)
 def feats_of(idx): return (raw_feats_of(idx) - MU) / SD
 def conds_of(idx, drop):
-    idx = np.sort(idx); c = [torch.from_numpy(af[k][idx]).to(dev)[:, None, :] for k in ("con", "emo", "sty")]
+    idx = np.sort(idx); c = [torch.from_numpy(af[k][idx]).to(dev)[:, None, :] if af is not None else torch.zeros(len(idx), 1, 256, device=dev) for k in ("con", "emo", "sty")]
     c.append(torch.tensor([PERSON.get(rows[i]["participant"], 0) for i in idx], device=dev))
     c.append(torch.from_numpy(np.stack([DIALS.get(rows[i]["participant"], np.zeros(6, np.float32)) for i in idx])).to(dev))
     c.append(torch.from_numpy(np.ascontiguousarray(FA[idx])).to(dev).float() if a.frame_audio else torch.zeros(len(idx), 1, 1, device=dev))
+    c.append(torch.from_numpy(TX[idx]).to(dev) if a.text else torch.zeros(len(idx), 1, device=dev))
     if drop > 0:
         keep = lambda shape: (torch.rand(shape, device=dev) >= drop).float()
-        c = [x * keep((len(idx), 1, 1)) for x in c[:3]] + [c[3] * keep((len(idx),)).long(), c[4] * keep((len(idx), 1)), c[5] * keep((len(idx), 1, 1))]
+        c = [x * keep((len(idx), 1, 1)) for x in c[:3]] + [c[3] * keep((len(idx),)).long(), c[4] * keep((len(idx), 1)), c[5] * keep((len(idx), 1, 1)), c[6] * keep((len(idx), 1))]
     return c
-def kw(c): return dict(person=c[3], dials=c[4], frame_audio=c[5]) if a.arch == "wide" else {}
+def kw(c): return dict(person=c[3], dials=c[4], frame_audio=c[5], text=c[6]) if a.arch == "wide" else {}
 def to_aa(f):  # (B,300,333) -> (B,300,55,3) axis-angle numpy
     f = f * SD + MU
     return p3d.matrix_to_axis_angle(p3d.rotation_6d_to_matrix(f[..., :330].reshape(f.shape[0], T, 55, 6))).cpu().numpy()
