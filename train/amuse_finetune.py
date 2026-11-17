@@ -47,6 +47,7 @@ ap.add_argument("--cross-attn", action="store_true", help="wide: frame tokens se
 ap.add_argument("--ema", type=float, default=0, help="keep an exponential moving average of the denoiser weights (decay, e.g. 0.999) and save that as the checkpoint; 0 = off")
 ap.add_argument("--w-head", type=float, default=1, help="loss weight on the neck and head joints (12, 15) in the 6D feature layout")
 ap.add_argument("--w-legs", type=float, default=1, help="loss weight on the leg joints (1, 2, 4, 5, 7, 8, 10, 11)")
+ap.add_argument("--still-gate", action="store_true", help="wide: a per-clip prefix token with the target's stillness class (under 0.1, 0.1 to 0.3, over 0.3 of frames still; 3 = unknown), so holding still is a choice the model is told about")
 ap.add_argument("--still-weight", type=float, default=1, help="loss weight on frames whose target body speed is under 0.1 deg per frame (the listen_score stillness rule); 1 = off")
 ap.add_argument("--min-snr", type=float, default=0, help="min-SNR loss weighting: per-step weight min(SNR, gamma) for x0 prediction (eps: divided by SNR); 0 = plain")
 ap.add_argument("--frames", type=int, default=300, help="frames per chunk (300 for the 10 s listener chunks, 120 for the 4 s behavior windows)")
@@ -121,7 +122,8 @@ if a.arch == "wide":
             super().__init__(); s.d = d
             s.inp = nn.Linear(333, d); s.outp = nn.Linear(d, 333); s.cond = nn.ModuleList([nn.Linear(256, d) for _ in range(3)])
             s.time = nn.Sequential(nn.Linear(d, d), nn.SiLU(), nn.Linear(d, d))
-            s.both = a.persona and a.persona_mode == "both"; s.np = 4 + a.persona + s.both + a.text
+            s.both = a.persona and a.persona_mode == "both"; s.np = 4 + a.persona + s.both + a.text + a.still_gate
+            if a.still_gate: s.gate = nn.Embedding(4, d)
             if a.text: s.text = nn.Linear(384, d)
             if a.persona: s.dials = nn.Linear(6, d)
             if a.frame_audio: s.aud = nn.Sequential(nn.LayerNorm(768), nn.Linear(768, d))
@@ -130,7 +132,7 @@ if a.arch == "wide":
             pe = torch.zeros(T + s.np, d); pe[:, 0::2] = torch.sin(pos * div); pe[:, 1::2] = torch.cos(pos * div); s.register_buffer("pe", pe)
             s.enc = nn.TransformerEncoder(nn.TransformerEncoderLayer(d, heads, 4 * d, 0.1, "gelu", batch_first=True, norm_first=True), L)
             if a.cross_attn: s.enc = nn.TransformerDecoder(nn.TransformerDecoderLayer(d, heads, 4 * d, 0.1, "gelu", batch_first=True, norm_first=True), L)
-        def forward(s, sample, timestep, con_hidden, emo_hidden, sty_hidden, lengths=None, person=None, dials=None, frame_audio=None, text=None):
+        def forward(s, sample, timestep, con_hidden, emo_hidden, sty_hidden, lengths=None, person=None, dials=None, frame_audio=None, text=None, gate=None):
             B = sample.shape[0]; t = torch.as_tensor(timestep, device=sample.device).expand(B).float()
             half = s.d // 2; fr = torch.exp(-np.log(10000.0) * torch.arange(half, device=sample.device) / half)
             te = s.time(torch.cat([torch.sin(t[:, None] * fr), torch.cos(t[:, None] * fr)], -1))[:, None]
@@ -138,6 +140,7 @@ if a.arch == "wide":
             if s.both: toks.append(s.person(person)[:, None])
             if a.persona: toks.append(s.dials(dials)[:, None])
             if a.text: toks.append(s.text(text)[:, None])
+            if a.still_gate: toks.append(s.gate(gate)[:, None])
             fr_tok = s.inp(sample) + (s.aud(frame_audio) if a.frame_audio else 0)
             if a.cond_frames: fr_tok = fr_tok + torch.stack(toks, 0).sum(0)
             if a.cross_attn: return (s.outp(s.enc(fr_tok + s.pe[s.np:], torch.cat(toks, 1) + s.pe[:s.np])),)
@@ -181,17 +184,24 @@ def still_mask(idx):  # (B,T) frames whose target body speed (joints 1-21 mean g
     m = p3d.axis_angle_to_matrix(torch.from_numpy(np.ascontiguousarray(poses[np.sort(idx)][:, :, 1:22])).to(dev).float())
     rel = m[:, 1:] @ m[:, :-1].transpose(-1, -2); ang = torch.rad2deg(torch.acos(((rel.diagonal(dim1=-2, dim2=-1).sum(-1) - 1) / 2).clamp(-1, 1)))
     s = ang.mean(-1); return torch.cat([s[:, :1], s], 1) < 0.1
+GATE = np.full(len(rows), 3, np.int64)
+if a.still_gate:
+    for i in range(0, len(rows), 256):
+        ix = np.arange(i, min(i + 256, len(rows))); GATE[ix] = np.digitize(still_mask(ix).float().mean(1).cpu().numpy(), [0.1, 0.3])
+    print("still gate classes:", np.bincount(GATE[tr_idx], minlength=3).tolist(), flush=True)
 def conds_of(idx, drop):
     idx = np.sort(idx); c = [torch.from_numpy(af[k][idx]).to(dev)[:, None, :] if af is not None else torch.zeros(len(idx), 1, 256, device=dev) for k in ("con", "emo", "sty")]
     c.append(torch.tensor([PERSON.get(rows[i]["participant"], 0) for i in idx], device=dev))
     c.append(torch.from_numpy(np.stack([DIALS.get(rows[i]["participant"], np.zeros(6, np.float32)) for i in idx])).to(dev))
     c.append(torch.from_numpy(np.ascontiguousarray(FA[idx])).to(dev).float() if a.frame_audio else torch.zeros(len(idx), 1, 1, device=dev))
     c.append(torch.from_numpy(TX[idx]).to(dev) if a.text else torch.zeros(len(idx), 1, device=dev))
+    c.append(torch.from_numpy(GATE[idx]).to(dev))
     if drop > 0:
         keep = lambda shape: (torch.rand(shape, device=dev) >= drop).float()
-        c = [x * keep((len(idx), 1, 1)) for x in c[:3]] + [c[3] * keep((len(idx),)).long(), c[4] * keep((len(idx), 1)), c[5] * keep((len(idx), 1, 1)), c[6] * keep((len(idx), 1))]
+        c = [x * keep((len(idx), 1, 1)) for x in c[:3]] + [c[3] * keep((len(idx),)).long(), c[4] * keep((len(idx), 1)), c[5] * keep((len(idx), 1, 1)), c[6] * keep((len(idx), 1)),
+             torch.where(keep((len(idx),)) > 0, c[7], torch.full_like(c[7], 3))]
     return c
-def kw(c): return dict(person=c[3], dials=c[4], frame_audio=c[5], text=c[6]) if a.arch == "wide" else {}
+def kw(c): return dict(person=c[3], dials=c[4], frame_audio=c[5], text=c[6], gate=c[7]) if a.arch == "wide" else {}
 def to_aa(f):  # (B,300,333) -> (B,300,55,3) axis-angle numpy
     f = f * SD + MU
     return p3d.matrix_to_axis_angle(p3d.rotation_6d_to_matrix(f[..., :330].reshape(f.shape[0], T, 55, 6))).cpu().numpy()
@@ -203,7 +213,7 @@ def decode(z, B):
 def sample(conds, B, guidance):
     sched = ddim; sched.set_timesteps(a.steps or model.num_inference_timesteps)
     z = torch.randn((B, T, 333) if a.raw else (B, S, D), device=dev) * sched.init_noise_sigma
-    zero = [torch.zeros_like(c) for c in conds]
+    zero = [torch.zeros_like(c) for c in conds]; zero[7] = torch.full_like(conds[7], 3)  # the unconditioned gate is "unknown", not the busiest class
     for t in sched.timesteps.to(dev):
         e_c = den(sample=z, timestep=t, con_hidden=conds[0], emo_hidden=conds[1], sty_hidden=conds[2], lengths=[T] * B, **kw(conds))[0]
         e_u = den(sample=z, timestep=t, con_hidden=zero[0], emo_hidden=zero[1], sty_hidden=zero[2], lengths=[T] * B, **kw(zero))[0]
