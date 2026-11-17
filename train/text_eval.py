@@ -9,7 +9,7 @@ from scipy.spatial.transform import Rotation as R
 from scipy.signal import butter, sosfiltfilt, find_peaks
 H = Path.home()
 sys.argv = [sys.argv[0], "--audio-root", str(H / "backbone/demo_models/amuse/hf/amuse-audio"), "--ft", str(H / "backbone/amuse_text"), "--out", str(H / "backbone/amuse_ft/persona_eval"),
-            "--arch", "wide", "--pred", "x0", "--demo", os.environ["AMUSE_CKPT"], "--demo-n", "0", "--batch", "32", "--persona", "--persona-mode", "dials", "--text", "--frames", "120", "--kinds", "annotated,still"]
+            "--arch", "wide", "--pred", "x0", "--demo", os.environ["AMUSE_CKPT"], "--demo-n", "0", "--batch", "32", "--persona", "--persona-mode", "dials", "--text", "--frames", "120", "--kinds", "annotated,still"] + os.environ.get("AMUSE_EXTRA", "").split()
 src = open(Path(__file__).resolve().parent / "amuse_finetune.py").read().split("# ---- demo ----")[0]
 exec(compile(src, "amuse_finetune_head", "exec"))
 torch.set_grad_enabled(False); torch.manual_seed(0)
