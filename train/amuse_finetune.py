@@ -10,7 +10,7 @@ Runs on the GPU machine inside the amuse conda env from hf/amuse-lpdm:
     python amuse_finetune.py --audio-root <amuse-audio> --ft <dir with chunks.csv, chunks_poses.npy, audio_feats.npz> --out <run dir>
     python amuse_finetune.py ... --demo <checkpoint.pt> --guidance 2.5     # generate for test chunks, write npz for render_npz.py
 """
-import argparse, csv, json, sys, time
+import argparse, copy, csv, json, sys, time
 from pathlib import Path
 import numpy as np, torch, torch.nn as nn, torch.nn.functional as F
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -44,6 +44,7 @@ ap.add_argument("--steps", type=int, default=0, help="sampling steps (0 = AMUSE'
 ap.add_argument("--final", default="x0", choices=["x0", "sample"], help="x0: return the clean prediction of the last step (a conditional mean); sample: the last sample itself")
 ap.add_argument("--cond-frames", action="store_true", help="wide: add the summed time and condition tokens to every frame token as well as keeping them as prefix tokens")
 ap.add_argument("--cross-attn", action="store_true", help="wide: frame tokens self-attend among themselves and cross-attend to the time and condition tokens in every layer (decoder layers)")
+ap.add_argument("--ema", type=float, default=0, help="keep an exponential moving average of the denoiser weights (decay, e.g. 0.999) and save that as the checkpoint; 0 = off")
 ap.add_argument("--still-weight", type=float, default=1, help="loss weight on frames whose target body speed is under 0.1 deg per frame (the listen_score stillness rule); 1 = off")
 ap.add_argument("--min-snr", type=float, default=0, help="min-SNR loss weighting: per-step weight min(SNR, gamma) for x0 prediction (eps: divided by SNR); 0 = plain")
 ap.add_argument("--frames", type=int, default=300, help="frames per chunk (300 for the 10 s listener chunks, 120 for the 4 s behavior windows)")
@@ -235,7 +236,7 @@ def evaluate(n=256):
     return dict(rec=m["rec"] / len(idx), diff=m["diff"] / len(idx), joint_err=float(np.mean(m["joint_err"])), head_corr=float(np.nanmean(m["head_corr"])), head_ratio=float(np.mean(m["head_ratio"])))
 
 def save(path, epoch):
-    torch.save(dict(vae=vae.state_dict(), denoiser=den.state_dict(), latent_tokens=S, raw=a.raw, epoch=epoch, args=vars(a), mu=MU.cpu(), sd=SD.cpu(), person=PERSON), path)
+    torch.save(dict(vae=vae.state_dict(), denoiser=(ema if a.ema else den).state_dict(), latent_tokens=S, raw=a.raw, epoch=epoch, args=vars(a), mu=MU.cpu(), sd=SD.cpu(), person=PERSON), path)
 
 # ---- demo ----
 if a.demo:
@@ -261,6 +262,7 @@ if a.resume:
     if a.cross_attn and not ck["args"].get("cross_attn"): sd_ = {k.replace(".norm2.", ".norm3."): v for k, v in sd_.items()}  # encoder FFN norm is the decoder's norm3; cross-attention starts fresh
     miss = den.load_state_dict(sd_, strict=False).missing_keys
     if miss: print("resume: new modules", sorted({k.split(".")[0] for k in miss}), flush=True)
+ema = copy.deepcopy(den) if a.ema else None
 log = open(out / "log.jsonl", "a")
 print("before:", json.dumps(evaluate()), flush=True)
 step = 0
@@ -283,6 +285,9 @@ for epoch in range(start, a.epochs):
             if a.vel_weight: diff = diff + a.vel_weight * F.mse_loss(pred[:, 1:] - pred[:, :-1], tgt[:, 1:] - tgt[:, :-1])
             loss = diff
             opt.zero_grad(set_to_none=True); loss.backward(); opt.step()
+            if a.ema:
+                with torch.no_grad():
+                    for e, p in zip(ema.parameters(), den.parameters()): e.lerp_(p, 1 - a.ema)
             agg["diff"] += diff.item(); agg["n"] += 1; step += 1
             if step % 100 == 0: print(f"ep {epoch} step {step} diff {diff.item():.4f} {time.time() - t0:.0f}s", flush=True)
             if a.max_steps and step >= a.max_steps: print(f"{a.max_steps} steps in {time.time() - t0:.1f}s", flush=True); sys.exit()
