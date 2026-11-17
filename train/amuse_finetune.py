@@ -43,6 +43,7 @@ ap.add_argument("--text", action="store_true", help="wide only: a token from the
 ap.add_argument("--steps", type=int, default=0, help="sampling steps (0 = AMUSE's 50)"); ap.add_argument("--eta", type=float, default=-1, help="DDIM eta (negative = AMUSE's)")
 ap.add_argument("--final", default="x0", choices=["x0", "sample"], help="x0: return the clean prediction of the last step (a conditional mean); sample: the last sample itself")
 ap.add_argument("--cond-frames", action="store_true", help="wide: add the summed time and condition tokens to every frame token as well as keeping them as prefix tokens")
+ap.add_argument("--cross-attn", action="store_true", help="wide: frame tokens self-attend among themselves and cross-attend to the time and condition tokens in every layer (decoder layers)")
 ap.add_argument("--still-weight", type=float, default=1, help="loss weight on frames whose target body speed is under 0.1 deg per frame (the listen_score stillness rule); 1 = off")
 ap.add_argument("--min-snr", type=float, default=0, help="min-SNR loss weighting: per-step weight min(SNR, gamma) for x0 prediction (eps: divided by SNR); 0 = plain")
 ap.add_argument("--frames", type=int, default=300, help="frames per chunk (300 for the 10 s listener chunks, 120 for the 4 s behavior windows)")
@@ -125,6 +126,7 @@ if a.arch == "wide":
             pos = torch.arange(T + s.np)[:, None]; div = torch.exp(torch.arange(0, d, 2) * (-np.log(10000.0) / d))
             pe = torch.zeros(T + s.np, d); pe[:, 0::2] = torch.sin(pos * div); pe[:, 1::2] = torch.cos(pos * div); s.register_buffer("pe", pe)
             s.enc = nn.TransformerEncoder(nn.TransformerEncoderLayer(d, heads, 4 * d, 0.1, "gelu", batch_first=True, norm_first=True), L)
+            if a.cross_attn: s.enc = nn.TransformerDecoder(nn.TransformerDecoderLayer(d, heads, 4 * d, 0.1, "gelu", batch_first=True, norm_first=True), L)
         def forward(s, sample, timestep, con_hidden, emo_hidden, sty_hidden, lengths=None, person=None, dials=None, frame_audio=None, text=None):
             B = sample.shape[0]; t = torch.as_tensor(timestep, device=sample.device).expand(B).float()
             half = s.d // 2; fr = torch.exp(-np.log(10000.0) * torch.arange(half, device=sample.device) / half)
@@ -135,6 +137,7 @@ if a.arch == "wide":
             if a.text: toks.append(s.text(text)[:, None])
             fr_tok = s.inp(sample) + (s.aud(frame_audio) if a.frame_audio else 0)
             if a.cond_frames: fr_tok = fr_tok + torch.stack(toks, 0).sum(0)
+            if a.cross_attn: return (s.outp(s.enc(fr_tok + s.pe[s.np:], torch.cat(toks, 1) + s.pe[:s.np])),)
             x = torch.cat(toks + [fr_tok], 1) + s.pe
             return (s.outp(s.enc(x)[:, s.np:]),)
     den = WideDenoiser(a.width, a.layers).to(dev)
@@ -254,7 +257,9 @@ opt = torch.optim.AdamW(list(den.parameters()) if a.raw else list(vae.parameters
 start = 0
 if a.resume:
     ck = torch.load(a.resume); vae.load_state_dict(ck["vae"]); start = ck["epoch"] + 1
-    sd_ = {k: v for k, v in ck["denoiser"].items() if k != "pe"}; miss = den.load_state_dict(sd_, strict=False).missing_keys
+    sd_ = {k: v for k, v in ck["denoiser"].items() if k != "pe"}
+    if a.cross_attn and not ck["args"].get("cross_attn"): sd_ = {k.replace(".norm2.", ".norm3."): v for k, v in sd_.items()}  # encoder FFN norm is the decoder's norm3; cross-attention starts fresh
+    miss = den.load_state_dict(sd_, strict=False).missing_keys
     if miss: print("resume: new modules", sorted({k.split(".")[0] for k in miss}), flush=True)
 log = open(out / "log.jsonl", "a")
 print("before:", json.dumps(evaluate()), flush=True)
