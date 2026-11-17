@@ -34,3 +34,29 @@ cd ~/backbone/demo_models/amuse/hf/amuse-lpdm
 - Speed: 0.23 s per step of 32 chunks, 225 steps per epoch, about 1 min per epoch with the eval on a 5090 shared with another job.
 - Before training (held-out listen chunks, ten tokens): reconstruction MSE 0.048, joint error 22 deg, head-speed correlation 0.02. The eval line in log.jsonl has the same fields per epoch.
 - Demo: `amuse_finetune.py ... --demo ~/backbone/amuse_ft/runs/listen_tok10/last.pt --guidance 2.5 --out <dir>` writes `<file>_<start>_{gt,rec,gen}.npz`; render with `~/backbone/demo_models/render_npz.py`.
+
+### Raw-pose listener diffuser and persona dials (2026-11-15/16)
+
+The VAE route is dead for listening: one latent per 10 s averages the head (head motion 20 % of real in every fine-tune, a velocity loss freezes it). AMUSE's own denoiser on raw 300 x 333 poses locks a pose and jitters (nine tenths of head energy above 1 Hz, nothing left after smoothing). What works is `--arch wide`: our 8-layer, 512-wide pre-norm transformer over the frames with the three audio vectors as prefix tokens, per-feature standardization (`--norm`), x0 prediction, DDIM-50 returning the clean prediction. 300 epochs at batch 16 take 4 h on the 5090; the held-out loss bottoms at epoch 160 (0.074), joint error 13-15 deg, head motion at real rate with real slow motion under it.
+
+Nods are rare in the data: with a 1-4 Hz head-pitch detector (three half-swings over 1.5 deg inside a second) 30 % of held-out listener chunks have one, 0.46 per 10 s, typical amplitude 2 deg. The wide model makes 0.09 per 10 s and none on the heaviest real nodders, because AMUSE's audio vectors have no time axis. Frame-level partner audio is the planned fix.
+
+Persona: `--persona` adds a dials token (and with `--persona-mode both` a person token for the 77 training people); both dropped at the audio rate. Resumed from the wide epoch 160 weights for 140 epochs. Commanded vs realized dials on 23 held-out people (`persona_eval.py`), correlation across people, and the one-dial sweep with dials-only guidance 6 (`dial_guide.py`):
+
+| dial | plain listener | person + dials (ep 240) | dials only (ep 290) | dials-only sweep -2 -> +2 std, dials-only model |
+|---|---|---|---|---|
+| head speed | 0.34 | 0.59 | 0.43 | 0.23 -> 0.30 (people std 0.11) |
+| nod rate | -0.02 | 0.12 | 0.17 | 0 -> 0 (0.06 -> 0.25 under plain guidance 2.5) |
+| body speed | -0.11 | 0.43 | 0.52 | 0.19 -> 0.25 (std 0.10) |
+| arm speed | -0.28 | 0.14 | 0.29 | 0.40 -> 0.44 (std 0.32) |
+| stillness | 0.06 | 0.42 | 0.47 | 0.07 -> 0.49 (std 0.14) |
+| spine speed | 0.29 | 0.37 | 0.50 | 0.05 -> 0.08 (std 0.03) |
+
+The person token steals the job (dials weak, output sluggish at two thirds of real motion); dials only keeps real motion levels (realized means match real means) and tracks the dials better. Checkpoints on the GPU machine `~/backbone/amuse_ft/runs/{wide,persona,persona_dials}/`, evaluation json in `~/backbone/amuse_ft/persona_eval/`, clips under ~/Documents/research/backbone_data/demo_models/{wide,wide_nods2,dials}/.
+
+```
+# wide listener, then dials-only persona resumed from it (watchers run_wide.sh / run_persona_dials.sh in ~/backbone/amuse_ft on the GPU machine)
+python amuse_finetune.py --audio-root <amuse-audio> --ft ~/backbone/amuse_ft --out runs/wide --arch wide --pred x0 --epochs 300 --batch 16
+python amuse_finetune.py ... --out runs/persona_dials --arch wide --persona --persona-mode dials --pred x0 --epochs 300 --batch 16 --resume runs/wide/epoch159.pt
+python persona_eval.py runs/persona_dials/epoch289.pt persona out.json dials; python dial_guide.py runs/persona_dials/epoch289.pt dials
+```
