@@ -42,6 +42,7 @@ ap.add_argument("--frame-audio", action="store_true", help="wide only: add the p
 ap.add_argument("--text", action="store_true", help="wide only: a token from the sentence embedding of the chunk's behavior description (text_feats.npy), dropped like the other conditions")
 ap.add_argument("--steps", type=int, default=0, help="sampling steps (0 = AMUSE's 50)"); ap.add_argument("--eta", type=float, default=-1, help="DDIM eta (negative = AMUSE's)")
 ap.add_argument("--final", default="x0", choices=["x0", "sample"], help="x0: return the clean prediction of the last step (a conditional mean); sample: the last sample itself")
+ap.add_argument("--min-snr", type=float, default=0, help="min-SNR loss weighting: per-step weight min(SNR, gamma) for x0 prediction (eps: divided by SNR); 0 = plain")
 ap.add_argument("--frames", type=int, default=300, help="frames per chunk (300 for the 10 s listener chunks, 120 for the 4 s behavior windows)")
 a = ap.parse_args()
 if a.arch == "wide": a.raw = True; a.norm = True
@@ -260,6 +261,9 @@ for epoch in range(start, a.epochs):
             pred = den(sample=train_sched.add_noise(f, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B, **kw(c))[0]
             assert pred.shape == f.shape, pred.shape
             tgt = target_of(f, noise); diff = F.mse_loss(pred, tgt)
+            if a.min_snr > 0:
+                snr = (train_sched.alphas_cumprod.to(dev)[t] / (1 - train_sched.alphas_cumprod.to(dev)[t])); w = snr.clamp(max=a.min_snr) / (snr if a.pred == "eps" else 1)
+                diff = (F.mse_loss(pred, tgt, reduction="none").mean((1, 2)) * w).mean()
             if a.vel_weight: diff = diff + a.vel_weight * F.mse_loss(pred[:, 1:] - pred[:, :-1], tgt[:, 1:] - tgt[:, :-1])
             loss = diff
             opt.zero_grad(set_to_none=True); loss.backward(); opt.step()
