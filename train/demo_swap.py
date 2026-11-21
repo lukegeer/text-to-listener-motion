@@ -41,5 +41,6 @@ for k, i in enumerate(pick):
     allg["right"] += [x for x in gap(tr, tR) if x is not None]; allg["wrong"] += [x for x in gap(tr, tW) if x is not None]
     print(f"{rows[i]['file_id']}_{int(float(rows[i]['start_s'])):04d}  real {tr}  right audio {tR}  wrong audio {tW}  "
           f"right-vs-wrong pitch diff {np.abs(pR - pW).mean():.2f} deg  real-vs-right {np.abs(pr - pR).mean():.2f} deg", flush=True)
+np.savez(os.environ.get("AMUSE_PITCH_OUT", "swap_pitch.npz"), ids=np.array([f"{rows[i]['file_id']}_{int(float(rows[i]['start_s'])):04d}" for i in pick]), real=np.stack([head_pitch(x) for x in real]), right=np.stack([head_pitch(x) for x in right]), wrong=np.stack([head_pitch(x) for x in wrong]))
 for k, v in allg.items(): print(f"{k} audio: nearest generated nod to each real nod, median gap {np.median(v):.1f} s over {len(v)} real nods, within 0.5 s {np.mean(np.array(v) <= 0.5):.2f}")
 print("DEMO_SWAP_DONE", flush=True)
