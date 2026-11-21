@@ -54,6 +54,7 @@ ap.add_argument("--still-weight", type=float, default=1, help="loss weight on fr
 ap.add_argument("--min-snr", type=float, default=0, help="min-SNR loss weighting: per-step weight min(SNR, gamma) for x0 prediction (eps: divided by SNR); 0 = plain")
 ap.add_argument("--coarse", type=float, default=0, help="wide: refine mode, the target low-passed below this Hz (posture, slow turns; what the backbone stands in for) is added to every frame token and never dropped, so the model only has to add the detail; 0 = off")
 ap.add_argument("--no-audio", action="store_true", help="zero the three AMUSE audio vectors, so the dials (and text, gate) are the only conditions")
+ap.add_argument("--dial-loss", type=float, default=0, help="wide, x0, persona: weight of the realized-dial loss, the head speed and nod-band pitch std of the clean prediction against the person's own values (z-scored across people), so the dial input is needed to lower the loss; 0 = off")
 ap.add_argument("--frames", type=int, default=300, help="frames per chunk (300 for the 10 s listener chunks, 120 for the 4 s behavior windows)")
 a = ap.parse_args()
 if a.arch == "wide": a.raw = True; a.norm = True
@@ -216,6 +217,32 @@ def conds_of(idx, drop):
              torch.where(keep((len(idx),)) > 0, c[7], torch.full_like(c[7], 3)), c[8]]
     return c
 def kw(c): return dict(person=c[3], dials=c[4], frame_audio=c[5], text=c[6], gate=c[7], coarse=c[8]) if a.arch == "wide" else {}
+def stats_of(x):  # (B,T,NF) normalized features -> (B,2) head speed in deg per frame (neck plus head) and nod-band (1-4 Hz) pitch std in deg, differentiable
+    f = x * SD + MU; B = f.shape[0]; m = p3d.rotation_6d_to_matrix(f[..., :6 * len(JOINTS)].reshape(B, T, len(JOINTS), 6))
+    i12, i15 = JOINTS.index(12), JOINTS.index(15)
+    ang = lambda j: torch.rad2deg(2 * torch.asin(((m[:, 1:, j] - m[:, :-1, j]).flatten(-2).norm(dim=-1) / (2 * 2 ** 0.5)).clamp(max=1 - 1e-6)))  # geodesic angle, safe at 0
+    sp = (ang(i12) + ang(i15)).mean(1)
+    pitch = torch.rad2deg(p3d.matrix_to_euler_angles(m[:, :, i12] @ m[:, :, i15], "XYZ")[..., 0])
+    P = torch.fft.rfft(pitch, dim=1); k = torch.arange(P.shape[1], device=dev) * 30 / T; band = torch.fft.irfft(P * ((k >= 1) & (k <= 4)), n=T, dim=1)
+    return torch.stack([sp, band.std(1)], 1)
+TGT = torch.full((len(rows), 2), float("nan"), device=dev)  # per chunk: the person's mean head stats over their listen chunks, z-scored across people
+if a.dial_loss:
+    assert a.arch == "wide" and a.pred == "x0" and a.persona and 12 in JOINTS and 15 in JOINTS
+    per = {}
+    with torch.no_grad():
+        allidx = np.concatenate([tr_idx, te_idx])
+        for i in range(0, len(allidx), 200):
+            b = np.sort(allidx[i:i + 200]); st = stats_of(feats_of(b)).cpu().numpy()
+            for j, v in zip(b, st): per.setdefault(rows[j]["participant"], []).append(v)
+    per = {p: np.mean(v, 0) for p, v in per.items()}; P_ = np.stack(list(per.values())); TMU, TSD = P_.mean(0), P_.std(0)
+    for i, r in enumerate(rows):
+        if r["participant"] in per: TGT[i] = torch.from_numpy((per[r["participant"]] - TMU) / TSD).to(dev).float()
+    print("dial loss targets: %d people, head speed %.3f +- %.3f deg/frame, nod band %.3f +- %.3f deg" % (len(per), TMU[0], TSD[0], TMU[1], TSD[1]), flush=True)
+def dial_loss_of(x0, b, c):  # z-scored stat error of the clean prediction, on clips whose dials were given (not dropped) and whose person has targets
+    tgt = TGT[np.sort(b)]; ok = (c[4].abs().sum(1) > 0) & ~torch.isnan(tgt).any(1)
+    if ok.sum() == 0: return x0.sum() * 0
+    z = (stats_of(x0[ok]) - torch.from_numpy(TMU).to(dev).float()) / torch.from_numpy(TSD).to(dev).float()
+    return ((z - tgt[ok]) ** 2).mean()
 ID6 = torch.tensor([1.0, 0, 0, 0, 1, 0], device=dev)  # identity rotation in 6D
 def to_aa(f, fill=None):  # (B,300,NF) -> (B,300,55,3) axis-angle numpy; joints the model does not cover come from fill (B,300,55,3 axis-angle) or stay at identity
     f = f * SD + MU; B = f.shape[0]
@@ -248,7 +275,7 @@ def head_metrics(g, r):  # per-chunk numpy (300,55,3): body joint error, head sp
 
 @torch.no_grad()
 def evaluate(n=256):
-    vae.eval(); den.eval(); idx = te_idx[:n]; m = dict(rec=0.0, diff=0.0, diff_shuf=0.0, joint_err=[], head_corr=[], head_ratio=[])
+    vae.eval(); den.eval(); idx = te_idx[:n]; m = dict(rec=0.0, diff=0.0, diff_shuf=0.0, dial=0.0, dial_shuf=0.0, joint_err=[], head_corr=[], head_ratio=[])
     for i in range(0, len(idx), a.batch):
         b = idx[i:i + a.batch]; f = feats_of(b); B = len(b)
         if a.raw:  # no VAE: diffusion loss on the poses, and generated samples against the real chunk for the first batches
@@ -257,7 +284,9 @@ def evaluate(n=256):
             m["diff"] += F.mse_loss(pred, target_of(f, noise)).item() * B
             if a.persona:  # the same loss with every clip given another clip's dials: equal to diff means the dials are ignored
                 c2 = list(c); c2[4] = c[4].roll(1, 0)
-                m["diff_shuf"] += F.mse_loss(den(sample=train_sched.add_noise(f, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B, **kw(c2))[0], target_of(f, noise)).item() * B
+                pred2 = den(sample=train_sched.add_noise(f, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B, **kw(c2))[0]
+                m["diff_shuf"] += F.mse_loss(pred2, target_of(f, noise)).item() * B
+                if a.dial_loss: m["dial"] += dial_loss_of(pred, b, c).item() * B; m["dial_shuf"] += dial_loss_of(pred2, b, c).item() * B
             if i < 2 * a.batch:
                 for g, r in zip(to_aa(f), to_aa(sample(c, B, a.guidance))):
                     e, hc, hr = head_metrics(g, r); m["joint_err"].append(e); m["head_corr"].append(hc); m["head_ratio"].append(hr)
@@ -271,7 +300,7 @@ def evaluate(n=256):
         for g, r in zip(to_aa(f), to_aa(rst)):
             e, hc, hr = head_metrics(g, r); m["joint_err"].append(e); m["head_corr"].append(hc); m["head_ratio"].append(hr)
     vae.train(); den.train()
-    return dict(rec=m["rec"] / len(idx), diff=m["diff"] / len(idx), diff_shuf=m["diff_shuf"] / len(idx), joint_err=float(np.mean(m["joint_err"])), head_corr=float(np.nanmean(m["head_corr"])), head_ratio=float(np.mean(m["head_ratio"])))
+    return dict(rec=m["rec"] / len(idx), diff=m["diff"] / len(idx), diff_shuf=m["diff_shuf"] / len(idx), dial=m["dial"] / len(idx), dial_shuf=m["dial_shuf"] / len(idx), joint_err=float(np.mean(m["joint_err"])), head_corr=float(np.nanmean(m["head_corr"])), head_ratio=float(np.mean(m["head_ratio"])))
 
 def save(path, epoch):
     torch.save(dict(vae=vae.state_dict(), denoiser=(ema if a.ema else den).state_dict(), latent_tokens=S, raw=a.raw, epoch=epoch, args=vars(a), mu=MU.cpu(), sd=SD.cpu(), person=PERSON), path)
@@ -307,7 +336,7 @@ log = open(out / "log.jsonl", "a")
 print("before:", json.dumps(evaluate()), flush=True)
 step = 0
 for epoch in range(start, a.epochs):
-    t0 = time.time(); perm = np.random.permutation(tr_idx); agg = dict(rec=0.0, kl=0.0, diff=0.0, n=0)
+    t0 = time.time(); perm = np.random.permutation(tr_idx); agg = dict(rec=0.0, kl=0.0, diff=0.0, dial=0.0, n=0)
     for i in range(0, len(perm) - a.batch + 1, a.batch):
         b = perm[i:i + a.batch]; f = feats_of(b); B = len(b)
         if a.raw:
@@ -324,6 +353,7 @@ for epoch in range(start, a.epochs):
                 diff = e.mean()
             if a.vel_weight: diff = diff + a.vel_weight * F.mse_loss(pred[:, 1:] - pred[:, :-1], tgt[:, 1:] - tgt[:, :-1])
             loss = diff
+            if a.dial_loss: dl = dial_loss_of(pred, b, c); loss = loss + a.dial_loss * dl; agg["dial"] += dl.item()
             opt.zero_grad(set_to_none=True); loss.backward(); opt.step()
             if a.ema:
                 with torch.no_grad():
@@ -346,7 +376,7 @@ for epoch in range(start, a.epochs):
         agg["rec"] += rec.item(); agg["kl"] += kl.item(); agg["diff"] += diff.item(); agg["n"] += 1; step += 1
         if step % 100 == 0: print(f"ep {epoch} step {step} rec {rec.item():.5f} kl {kl.item():.3f} diff {diff.item():.4f} {time.time() - t0:.0f}s", flush=True)
         if a.max_steps and step >= a.max_steps: print(f"{a.max_steps} steps in {time.time() - t0:.1f}s, {len(tr_idx) // a.batch} steps per epoch", flush=True); sys.exit()
-    ev = evaluate(); rec_ = {k: agg[k] / max(agg["n"], 1) for k in ("rec", "kl", "diff")}
+    ev = evaluate(); rec_ = {k: agg[k] / max(agg["n"], 1) for k in ("rec", "kl", "diff", "dial")}
     line = dict(epoch=epoch, time_s=round(time.time() - t0), train=rec_, test=ev); log.write(json.dumps(line) + "\n"); log.flush()
     print(json.dumps(line), flush=True)
     save(out / "last.pt", epoch)
