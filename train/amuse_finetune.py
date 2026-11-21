@@ -49,12 +49,16 @@ ap.add_argument("--w-head", type=float, default=1, help="loss weight on the neck
 ap.add_argument("--w-legs", type=float, default=1, help="loss weight on the leg joints (1, 2, 4, 5, 7, 8, 10, 11)")
 ap.add_argument("--still-gate", action="store_true", help="wide: a per-clip prefix token with the target's stillness class (under 0.1, 0.1 to 0.3, over 0.3 of frames still; 3 = unknown), so holding still is a choice the model is told about")
 ap.add_argument("--save-every", type=int, default=10, help="save an epochNNN.pt checkpoint every this many epochs (default 10)")
+ap.add_argument("--parts", default="all", choices=["all", "head", "upper", "lower"], help="which joints the diffuser models (EMAGE-style split): head = neck and head; upper = spine, arms and hands; lower = root, hips and legs; all = every joint plus the root translation")
 ap.add_argument("--still-weight", type=float, default=1, help="loss weight on frames whose target body speed is under 0.1 deg per frame (the listen_score stillness rule); 1 = off")
 ap.add_argument("--min-snr", type=float, default=0, help="min-SNR loss weighting: per-step weight min(SNR, gamma) for x0 prediction (eps: divided by SNR); 0 = plain")
 ap.add_argument("--frames", type=int, default=300, help="frames per chunk (300 for the 10 s listener chunks, 120 for the 4 s behavior windows)")
 a = ap.parse_args()
 if a.arch == "wide": a.raw = True; a.norm = True
 torch.manual_seed(a.seed); np.random.seed(a.seed)
+PARTS = dict(all=list(range(55)), head=[12, 15], upper=[3, 6, 9, 13, 14, 16, 17, 18, 19, 20, 21] + list(range(25, 55)), lower=[0, 1, 2, 4, 5, 7, 8, 10, 11])
+JOINTS = PARTS[a.parts]; NF = 6 * len(JOINTS) + (3 if a.parts == "all" else 0)  # features per frame: 6D rotation per modeled joint, plus the root translation for the full body
+def slot(j): return JOINTS.index(j) * 6 if j in JOINTS else None
 dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
 
@@ -121,7 +125,7 @@ if a.arch == "wide":
         """Plain pre-norm transformer encoder over [time, con, emo, sty] + 300 frame tokens, sine positions, x0 or eps out."""
         def __init__(s, d, L, heads=8):
             super().__init__(); s.d = d
-            s.inp = nn.Linear(333, d); s.outp = nn.Linear(d, 333); s.cond = nn.ModuleList([nn.Linear(256, d) for _ in range(3)])
+            s.inp = nn.Linear(NF, d); s.outp = nn.Linear(d, NF); s.cond = nn.ModuleList([nn.Linear(256, d) for _ in range(3)])
             s.time = nn.Sequential(nn.Linear(d, d), nn.SiLU(), nn.Linear(d, d))
             s.both = a.persona and a.persona_mode == "both"; s.np = 4 + a.persona + s.both + a.text + a.still_gate
             if a.still_gate: s.gate = nn.Embedding(4, d)
@@ -164,22 +168,24 @@ tr_idx = np.array([int(r["idx"]) for r in rows if r["split"] == "train" and r["k
 te_idx = np.array([int(r["idx"]) for r in rows if r["split"] == "test" and r["kind"] in kinds and ok[int(r["idx"])]])
 print(f"train chunks {len(tr_idx)}, test chunks {len(te_idx)}, latent tokens {S}, device {dev}", flush=True)
 TRANS = torch.tensor([0.0, 1.28, 0.0], device=dev)
-FW = torch.ones(333, device=dev)
-for j in (12, 15): FW[j * 6:j * 6 + 6] = a.head_weight  # neck, head
+FW = torch.ones(NF, device=dev)
+for j in (12, 15):
+    if slot(j) is not None: FW[slot(j):slot(j) + 6] = a.head_weight  # neck, head
 
-def raw_feats_of(idx):  # chunk indices -> (B,300,333) 6D rotations + constant root
-    aa = torch.from_numpy(np.ascontiguousarray(poses[np.sort(idx)])).to(dev).float()
-    r6 = p3d.matrix_to_rotation_6d(p3d.axis_angle_to_matrix(aa)).reshape(len(idx), T, 330)
-    return torch.cat([r6, TRANS.expand(len(idx), T, 3)], -1)
-MU, SD = torch.zeros(333, device=dev), torch.ones(333, device=dev)
+def raw_feats_of(idx):  # chunk indices -> (B,300,NF) 6D rotations of the modeled joints (+ constant root for the full body)
+    aa = torch.from_numpy(np.ascontiguousarray(poses[np.sort(idx)][:, :, JOINTS])).to(dev).float()
+    r6 = p3d.matrix_to_rotation_6d(p3d.axis_angle_to_matrix(aa)).reshape(len(idx), T, 6 * len(JOINTS))
+    return torch.cat([r6, TRANS.expand(len(idx), T, 3)], -1) if a.parts == "all" else r6
+MU, SD = torch.zeros(NF, device=dev), torch.ones(NF, device=dev)
 if a.norm:  # per-feature standardization from 2000 training chunks; constant features (root, jaw, eyes) keep std 1
-    fs = torch.cat([raw_feats_of(tr_idx[i:i + 200]) for i in range(0, min(len(tr_idx), 2000), 200)]).reshape(-1, 333)
+    fs = torch.cat([raw_feats_of(tr_idx[i:i + 200]) for i in range(0, min(len(tr_idx), 2000), 200)]).reshape(-1, NF)
     MU, SD = fs.mean(0), fs.std(0); SD = torch.where(SD < 1e-4, torch.ones_like(SD), SD.clamp(min=0.01)); del fs
-    print("norm: median feature std %.4f, head std %.4f" % (SD.median().item(), SD[90:96].mean().item()), flush=True)
+    print("norm: median feature std %.4f, head std %.4f" % (SD.median().item(), SD[slot(15):slot(15) + 6].mean().item() if slot(15) is not None else float("nan")), flush=True)
 def feats_of(idx): return (raw_feats_of(idx) - MU) / SD
-PW = torch.ones(333, device=dev)
+PW = torch.ones(NF, device=dev)
 for js, w in (((12, 15), a.w_head), ((1, 2, 4, 5, 7, 8, 10, 11), a.w_legs)):
-    for j in js: PW[6 * j:6 * j + 6] = w
+    for j in js:
+        if slot(j) is not None: PW[slot(j):slot(j) + 6] = w
 PART = a.w_head != 1 or a.w_legs != 1
 def still_mask(idx):  # (B,T) frames whose target body speed (joints 1-21 mean geodesic angle per frame) is under 0.1 deg, as in listen_score
     m = p3d.axis_angle_to_matrix(torch.from_numpy(np.ascontiguousarray(poses[np.sort(idx)][:, :, 1:22])).to(dev).float())
@@ -203,9 +209,14 @@ def conds_of(idx, drop):
              torch.where(keep((len(idx),)) > 0, c[7], torch.full_like(c[7], 3))]
     return c
 def kw(c): return dict(person=c[3], dials=c[4], frame_audio=c[5], text=c[6], gate=c[7]) if a.arch == "wide" else {}
-def to_aa(f):  # (B,300,333) -> (B,300,55,3) axis-angle numpy
-    f = f * SD + MU
-    return p3d.matrix_to_axis_angle(p3d.rotation_6d_to_matrix(f[..., :330].reshape(f.shape[0], T, 55, 6))).cpu().numpy()
+ID6 = torch.tensor([1.0, 0, 0, 0, 1, 0], device=dev)  # identity rotation in 6D
+def to_aa(f, fill=None):  # (B,300,NF) -> (B,300,55,3) axis-angle numpy; joints the model does not cover come from fill (B,300,55,3 axis-angle) or stay at identity
+    f = f * SD + MU; B = f.shape[0]
+    full = ID6.expand(B, T, 55, 6).clone(); full[:, :, JOINTS] = f[..., :6 * len(JOINTS)].reshape(B, T, len(JOINTS), 6)
+    aa = p3d.matrix_to_axis_angle(p3d.rotation_6d_to_matrix(full)).cpu().numpy()
+    if fill is not None:
+        others = [j for j in range(55) if j not in JOINTS]; aa[:, :, others] = fill[:, :, others]
+    return aa
 def decode(z, B):
     r = vae.decode(z=z, lengths=[T] * B)
     return r if r.shape[0] == B else r.permute(1, 0, 2)
@@ -213,7 +224,7 @@ def decode(z, B):
 @torch.no_grad()
 def sample(conds, B, guidance):
     sched = ddim; sched.set_timesteps(a.steps or model.num_inference_timesteps)
-    z = torch.randn((B, T, 333) if a.raw else (B, S, D), device=dev) * sched.init_noise_sigma
+    z = torch.randn((B, T, NF) if a.raw else (B, S, D), device=dev) * sched.init_noise_sigma
     zero = [torch.zeros_like(c) for c in conds]; zero[7] = torch.full_like(conds[7], 3)  # the unconditioned gate is "unknown", not the busiest class
     for t in sched.timesteps.to(dev):
         e_c = den(sample=z, timestep=t, con_hidden=conds[0], emo_hidden=conds[1], sty_hidden=conds[2], lengths=[T] * B, **kw(conds))[0]
@@ -261,7 +272,8 @@ if a.demo:
     ck = torch.load(a.demo); vae.load_state_dict(ck["vae"]); den.load_state_dict(ck["denoiser"]); vae.eval(); den.eval()
     idx = te_idx[::max(1, len(te_idx) // a.demo_n)][:a.demo_n]; f = feats_of(idx); B = len(idx)  # spread over held-out people
     gen = sample(conds_of(idx, 0.0), B, a.guidance); rec = f if a.raw else decode(vae.encode(features=f, lengths=[T] * B)[1].loc, B)
-    for name, arr in (("gt", to_aa(f)), ("rec", to_aa(rec)), ("gen", to_aa(gen))):
+    full = poses[np.sort(idx)].astype(np.float32)  # the real clip, every joint
+    for name, arr in (("gt", full), ("rec", to_aa(rec, full)), ("gen", to_aa(gen, full))):
         for k, i in enumerate(np.sort(idx)):
             r = rows[i]
             np.savez(out / f"{r['file_id']}_{int(float(r['start_s'])):04d}_{name}.npz", betas=np.zeros(300, np.float32), poses=arr[k].reshape(T, 165).astype(np.float32),
@@ -276,6 +288,7 @@ start = 0
 if a.resume:
     ck = torch.load(a.resume); vae.load_state_dict(ck["vae"]); start = ck["epoch"] + 1
     sd_ = {k: v for k, v in ck["denoiser"].items() if k != "pe"}
+    cur = den.state_dict(); sd_ = {k: v for k, v in sd_.items() if k not in cur or cur[k].shape == v.shape}  # a parts model resumed from the full body drops its in/out layers
     if a.cross_attn and not ck["args"].get("cross_attn"): sd_ = {k.replace(".norm2.", ".norm3."): v for k, v in sd_.items()}  # encoder FFN norm is the decoder's norm3; cross-attention starts fresh
     miss = den.load_state_dict(sd_, strict=False).missing_keys
     if miss: print("resume: new modules", sorted({k.split(".")[0] for k in miss}), flush=True)

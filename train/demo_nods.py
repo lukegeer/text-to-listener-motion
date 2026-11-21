@@ -28,6 +28,6 @@ for name, path in ckpts:
     d = OUT / name; d.mkdir(parents=True, exist_ok=True)
     den.load_state_dict(torch.load(path)["denoiser"]); den.eval(); torch.manual_seed(0)
     g = sample(conds_of(pick, 0.0), len(pick), a.guidance)
-    dump(d, "gt", to_aa(f), pick); dump(d, "gen", to_aa(g), pick)
+    full = poses[np.sort(pick)].astype(np.float32); dump(d, "gt", full, pick); dump(d, "gen", to_aa(g, full), pick)
     print(name, "nods real/gen per clip", [(nod_events(head_pitch(x))[0], nod_events(head_pitch(y))[0]) for x, y in zip(to_aa(f), to_aa(g))], flush=True)
 print("DEMO_NODS_DONE", flush=True)

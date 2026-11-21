@@ -40,6 +40,10 @@ m = lambda L, k: float(np.mean([d[k] for d in L]))
 r = dict(score=m(gen, "nod"), real_nod=m(real, "nod"), head_speed_ratio=m(gen, "head_speed") / m(real, "head_speed"), body_speed_ratio=m(gen, "body_speed") / m(real, "body_speed"),
          still_gen=m(gen, "still"), still_real=m(real, "still"), amp_p99_gen=float(np.percentile([d["amp"] for d in gen], 99)), amp_p99_real=float(np.percentile([d["amp"] for d in real], 99)),
          hf_gen=m(gen, "hf"), hf_real=m(real, "hf"), joint_err=float(np.mean(jerr)), chunks_with_nod_gen=int(sum(d["nod"] > 0 for d in gen)), chunks_with_nod_real=int(sum(d["nod"] > 0 for d in real)))
-r["guards_ok"] = bool(0.7 <= r["head_speed_ratio"] <= 1.5 and 0.7 <= r["body_speed_ratio"] <= 1.5 and abs(r["still_gen"] - r["still_real"]) <= 0.15
-                      and r["amp_p99_gen"] <= 2 * r["amp_p99_real"] and r["hf_gen"] <= 1.5 * r["hf_real"] and r["joint_err"] <= 20)
+if a.parts == "all":
+    r["guards_ok"] = bool(0.7 <= r["head_speed_ratio"] <= 1.5 and 0.7 <= r["body_speed_ratio"] <= 1.5 and abs(r["still_gen"] - r["still_real"]) <= 0.15
+                          and r["amp_p99_gen"] <= 2 * r["amp_p99_real"] and r["hf_gen"] <= 1.5 * r["hf_real"] and r["joint_err"] <= 20)
+else:  # a parts model: the uncovered joints sit at identity, so only the head measures mean anything
+    for k in ("body_speed_ratio", "still_gen", "still_real", "joint_err"): r[k] = None
+    r["parts"] = a.parts; r["guards_ok"] = bool(0.7 <= r["head_speed_ratio"] <= 1.5 and r["amp_p99_gen"] <= 2 * r["amp_p99_real"] and r["hf_gen"] <= 1.5 * r["hf_real"])
 print(json.dumps({k: (round(v, 3) if isinstance(v, float) else v) for k, v in r.items()}), flush=True); print("SCORE_DONE", flush=True)
