@@ -55,6 +55,8 @@ ap.add_argument("--min-snr", type=float, default=0, help="min-SNR loss weighting
 ap.add_argument("--coarse", type=float, default=0, help="wide: refine mode, the target low-passed below this Hz (posture, slow turns; what the backbone stands in for) is added to every frame token and never dropped, so the model only has to add the detail; 0 = off")
 ap.add_argument("--no-audio", action="store_true", help="zero the three AMUSE audio vectors, so the dials (and text, gate) are the only conditions")
 ap.add_argument("--dial-loss", type=float, default=0, help="wide, x0, persona: weight of the realized-dial loss, the head speed and nod-band pitch std of the clean prediction against the person's own values (z-scored across people), so the dial input is needed to lower the loss; 0 = off")
+ap.add_argument("--dial-steps", type=int, default=0, help="with --dial-loss: score a short DDIM sample of this many steps (gradients through every step) instead of the clean prediction at a random noise level; 0 = clean prediction")
+ap.add_argument("--dial-batch", type=int, default=8, help="with --dial-steps: clips per training step that get the short sample")
 ap.add_argument("--frames", type=int, default=300, help="frames per chunk (300 for the 10 s listener chunks, 120 for the 4 s behavior windows)")
 a = ap.parse_args()
 if a.arch == "wide": a.raw = True; a.norm = True
@@ -224,8 +226,8 @@ def stats_of(x):  # (B,T,NF) normalized features -> (B,2) head speed in deg per 
     sp = (ang(i12) + ang(i15)).mean(1)
     pitch = torch.rad2deg(p3d.matrix_to_euler_angles(m[:, :, i12] @ m[:, :, i15], "XYZ")[..., 0])
     P = torch.fft.rfft(pitch, dim=1); k = torch.arange(P.shape[1], device=dev) * 30 / T; band = torch.fft.irfft(P * ((k >= 1) & (k <= 4)), n=T, dim=1)
-    return torch.stack([sp, band.std(1)], 1)
-TGT = torch.full((len(rows), 2), float("nan"), device=dev)  # per chunk: the person's mean head stats over their listen chunks, z-scored across people
+    return torch.stack([sp, band.std(1), torch.sigmoid((band.abs() - 1.5) / 0.3).mean(1)], 1)
+TGT = torch.full((len(rows), 3), float("nan"), device=dev)  # per chunk: the person's mean head stats over their listen chunks, z-scored across people
 if a.dial_loss:
     assert a.arch == "wide" and a.pred == "x0" and a.persona and 12 in JOINTS and 15 in JOINTS
     per = {}
@@ -237,7 +239,7 @@ if a.dial_loss:
     per = {p: np.mean(v, 0) for p, v in per.items()}; P_ = np.stack(list(per.values())); TMU, TSD = P_.mean(0), P_.std(0)
     for i, r in enumerate(rows):
         if r["participant"] in per: TGT[i] = torch.from_numpy((per[r["participant"]] - TMU) / TSD).to(dev).float()
-    print("dial loss targets: %d people, head speed %.3f +- %.3f deg/frame, nod band %.3f +- %.3f deg" % (len(per), TMU[0], TSD[0], TMU[1], TSD[1]), flush=True)
+    print("dial loss targets: %d people, head speed %.3f +- %.3f deg/frame, nod band %.3f +- %.3f deg, nod frac %.3f +- %.3f" % (len(per), TMU[0], TSD[0], TMU[1], TSD[1], TMU[2], TSD[2]), flush=True)
 def dial_loss_of(x0, b, c):  # z-scored stat error of the clean prediction, on clips whose dials were given (not dropped) and whose person has targets
     tgt = TGT[np.sort(b)]; ok = (c[4].abs().sum(1) > 0) & ~torch.isnan(tgt).any(1)
     if ok.sum() == 0: return x0.sum() * 0
@@ -266,6 +268,13 @@ def sample(conds, B, guidance):
         out = sched.step(e_u + guidance * (e_c - e_u), t, z, eta=model.eta if a.eta < 0 else a.eta); z = out.prev_sample
     if a.pred == "x0" and a.final == "x0": z = out.pred_original_sample  # the clean prediction, not the last step's sample with its residual noise
     return z if a.raw else decode(z.permute(1, 0, 2), B)
+
+def short_sample(conds, B, steps):  # a few DDIM steps from noise with gradients kept, the clean prediction of the last step, like sample() with --final x0
+    sched = ddim; sched.set_timesteps(steps); z = torch.randn((B, T, NF), device=dev) * sched.init_noise_sigma
+    for t in sched.timesteps.to(dev):
+        e = den(sample=z, timestep=t, con_hidden=conds[0], emo_hidden=conds[1], sty_hidden=conds[2], lengths=[T] * B, **kw(conds))[0]
+        out = sched.step(e, t, z, eta=model.eta if a.eta < 0 else a.eta); z = out.prev_sample
+    return out.pred_original_sample
 
 def head_metrics(g, r):  # per-chunk numpy (300,55,3): body joint error, head speed correlation
     err = np.degrees((R.from_rotvec(g[:, :22].reshape(-1, 3)) * R.from_rotvec(r[:, :22].reshape(-1, 3)).inv()).magnitude()).mean()
@@ -353,7 +362,11 @@ for epoch in range(start, a.epochs):
                 diff = e.mean()
             if a.vel_weight: diff = diff + a.vel_weight * F.mse_loss(pred[:, 1:] - pred[:, :-1], tgt[:, 1:] - tgt[:, :-1])
             loss = diff
-            if a.dial_loss: dl = dial_loss_of(pred, b, c); loss = loss + a.dial_loss * dl; agg["dial"] += dl.item()
+            if a.dial_loss:
+                if a.dial_steps:
+                    b8 = np.sort(b)[:a.dial_batch]; c8 = conds_of(b8, 0.0); dl = dial_loss_of(short_sample(c8, len(b8), a.dial_steps), b8, c8)
+                else: dl = dial_loss_of(pred, b, c)
+                loss = loss + a.dial_loss * dl; agg["dial"] += dl.item()
             opt.zero_grad(set_to_none=True); loss.backward(); opt.step()
             if a.ema:
                 with torch.no_grad():
