@@ -52,6 +52,8 @@ ap.add_argument("--save-every", type=int, default=10, help="save an epochNNN.pt 
 ap.add_argument("--parts", default="all", choices=["all", "head", "upper", "lower"], help="which joints the diffuser models (EMAGE-style split): head = neck and head; upper = spine, arms and hands; lower = root, hips and legs; all = every joint plus the root translation")
 ap.add_argument("--still-weight", type=float, default=1, help="loss weight on frames whose target body speed is under 0.1 deg per frame (the listen_score stillness rule); 1 = off")
 ap.add_argument("--min-snr", type=float, default=0, help="min-SNR loss weighting: per-step weight min(SNR, gamma) for x0 prediction (eps: divided by SNR); 0 = plain")
+ap.add_argument("--coarse", type=float, default=0, help="wide: refine mode, the target low-passed below this Hz (posture, slow turns; what the backbone stands in for) is added to every frame token and never dropped, so the model only has to add the detail; 0 = off")
+ap.add_argument("--no-audio", action="store_true", help="zero the three AMUSE audio vectors, so the dials (and text, gate) are the only conditions")
 ap.add_argument("--frames", type=int, default=300, help="frames per chunk (300 for the 10 s listener chunks, 120 for the 4 s behavior windows)")
 a = ap.parse_args()
 if a.arch == "wide": a.raw = True; a.norm = True
@@ -132,12 +134,13 @@ if a.arch == "wide":
             if a.text: s.text = nn.Linear(384, d)
             if a.persona: s.dials = nn.Linear(6, d)
             if a.frame_audio: s.aud = nn.Sequential(nn.LayerNorm(768), nn.Linear(768, d))
+            if a.coarse: s.crs = nn.Linear(NF, d)
             if s.both: s.person = nn.Embedding(N_PEOPLE + 1, d)  # person index 0 = unknown or dropped
             pos = torch.arange(T + s.np)[:, None]; div = torch.exp(torch.arange(0, d, 2) * (-np.log(10000.0) / d))
             pe = torch.zeros(T + s.np, d); pe[:, 0::2] = torch.sin(pos * div); pe[:, 1::2] = torch.cos(pos * div); s.register_buffer("pe", pe)
             s.enc = nn.TransformerEncoder(nn.TransformerEncoderLayer(d, heads, 4 * d, 0.1, "gelu", batch_first=True, norm_first=True), L)
             if a.cross_attn: s.enc = nn.TransformerDecoder(nn.TransformerDecoderLayer(d, heads, 4 * d, 0.1, "gelu", batch_first=True, norm_first=True), L)
-        def forward(s, sample, timestep, con_hidden, emo_hidden, sty_hidden, lengths=None, person=None, dials=None, frame_audio=None, text=None, gate=None):
+        def forward(s, sample, timestep, con_hidden, emo_hidden, sty_hidden, lengths=None, person=None, dials=None, frame_audio=None, text=None, gate=None, coarse=None):
             B = sample.shape[0]; t = torch.as_tensor(timestep, device=sample.device).expand(B).float()
             half = s.d // 2; fr = torch.exp(-np.log(10000.0) * torch.arange(half, device=sample.device) / half)
             te = s.time(torch.cat([torch.sin(t[:, None] * fr), torch.cos(t[:, None] * fr)], -1))[:, None]
@@ -146,7 +149,7 @@ if a.arch == "wide":
             if a.persona: toks.append(s.dials(dials)[:, None])
             if a.text: toks.append(s.text(text)[:, None])
             if a.still_gate: toks.append(s.gate(gate)[:, None])
-            fr_tok = s.inp(sample) + (s.aud(frame_audio) if a.frame_audio else 0)
+            fr_tok = s.inp(sample) + (s.aud(frame_audio) if a.frame_audio else 0) + (s.crs(coarse) if a.coarse else 0)
             if a.cond_frames: fr_tok = fr_tok + torch.stack(toks, 0).sum(0)
             if a.cross_attn: return (s.outp(s.enc(fr_tok + s.pe[s.np:], torch.cat(toks, 1) + s.pe[:s.np])),)
             x = torch.cat(toks + [fr_tok], 1) + s.pe
@@ -196,6 +199,8 @@ if a.still_gate:
     for i in range(0, len(rows), 256):
         ix = np.arange(i, min(i + 256, len(rows))); GATE[ix] = np.digitize(still_mask(ix).float().mean(1).cpu().numpy(), [0.1, 0.3])
     print("still gate classes:", np.bincount(GATE[tr_idx], minlength=3).tolist(), flush=True)
+def coarse_of(f):  # (B,T,NF) -> the part below a.coarse Hz along time, the posture and slow turns the backbone makes; the detail is what is left
+    F_ = torch.fft.rfft(f, dim=1); F_[:, int(a.coarse * T / 30) + 1:] = 0; return torch.fft.irfft(F_, n=T, dim=1)
 def conds_of(idx, drop):
     idx = np.sort(idx); c = [torch.from_numpy(af[k][idx]).to(dev)[:, None, :] if af is not None else torch.zeros(len(idx), 1, 256, device=dev) for k in ("con", "emo", "sty")]
     c.append(torch.tensor([PERSON.get(rows[i]["participant"], 0) for i in idx], device=dev))
@@ -203,12 +208,14 @@ def conds_of(idx, drop):
     c.append(torch.from_numpy(np.ascontiguousarray(FA[idx])).to(dev).float() if a.frame_audio else torch.zeros(len(idx), 1, 1, device=dev))
     c.append(torch.from_numpy(TX[idx]).to(dev) if a.text else torch.zeros(len(idx), 1, device=dev))
     c.append(torch.from_numpy(GATE[idx]).to(dev))
+    c.append(coarse_of(feats_of(idx)) if a.coarse else torch.zeros(len(idx), 1, 1, device=dev))  # never dropped
+    if a.no_audio: c[:3] = [torch.zeros_like(x) for x in c[:3]]
     if drop > 0:
         keep = lambda shape: (torch.rand(shape, device=dev) >= drop).float()
         c = [x * keep((len(idx), 1, 1)) for x in c[:3]] + [c[3] * keep((len(idx),)).long(), c[4] * keep((len(idx), 1)), c[5] * keep((len(idx), 1, 1)), c[6] * keep((len(idx), 1)),
-             torch.where(keep((len(idx),)) > 0, c[7], torch.full_like(c[7], 3))]
+             torch.where(keep((len(idx),)) > 0, c[7], torch.full_like(c[7], 3)), c[8]]
     return c
-def kw(c): return dict(person=c[3], dials=c[4], frame_audio=c[5], text=c[6], gate=c[7]) if a.arch == "wide" else {}
+def kw(c): return dict(person=c[3], dials=c[4], frame_audio=c[5], text=c[6], gate=c[7], coarse=c[8]) if a.arch == "wide" else {}
 ID6 = torch.tensor([1.0, 0, 0, 0, 1, 0], device=dev)  # identity rotation in 6D
 def to_aa(f, fill=None):  # (B,300,NF) -> (B,300,55,3) axis-angle numpy; joints the model does not cover come from fill (B,300,55,3 axis-angle) or stay at identity
     f = f * SD + MU; B = f.shape[0]
@@ -225,7 +232,7 @@ def decode(z, B):
 def sample(conds, B, guidance):
     sched = ddim; sched.set_timesteps(a.steps or model.num_inference_timesteps)
     z = torch.randn((B, T, NF) if a.raw else (B, S, D), device=dev) * sched.init_noise_sigma
-    zero = [torch.zeros_like(c) for c in conds]; zero[7] = torch.full_like(conds[7], 3)  # the unconditioned gate is "unknown", not the busiest class
+    zero = [torch.zeros_like(c) for c in conds]; zero[7] = torch.full_like(conds[7], 3); zero[8] = conds[8]  # the unconditioned gate is "unknown", not the busiest class
     for t in sched.timesteps.to(dev):
         e_c = den(sample=z, timestep=t, con_hidden=conds[0], emo_hidden=conds[1], sty_hidden=conds[2], lengths=[T] * B, **kw(conds))[0]
         e_u = den(sample=z, timestep=t, con_hidden=zero[0], emo_hidden=zero[1], sty_hidden=zero[2], lengths=[T] * B, **kw(zero))[0]
@@ -241,13 +248,16 @@ def head_metrics(g, r):  # per-chunk numpy (300,55,3): body joint error, head sp
 
 @torch.no_grad()
 def evaluate(n=256):
-    vae.eval(); den.eval(); idx = te_idx[:n]; m = dict(rec=0.0, diff=0.0, joint_err=[], head_corr=[], head_ratio=[])
+    vae.eval(); den.eval(); idx = te_idx[:n]; m = dict(rec=0.0, diff=0.0, diff_shuf=0.0, joint_err=[], head_corr=[], head_ratio=[])
     for i in range(0, len(idx), a.batch):
         b = idx[i:i + a.batch]; f = feats_of(b); B = len(b)
         if a.raw:  # no VAE: diffusion loss on the poses, and generated samples against the real chunk for the first batches
             noise = torch.randn_like(f); t = torch.randint(0, nsc["num_train_timesteps"], (B,), device=dev); c = conds_of(b, 0.0)
             pred = den(sample=train_sched.add_noise(f, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B, **kw(c))[0]
             m["diff"] += F.mse_loss(pred, target_of(f, noise)).item() * B
+            if a.persona:  # the same loss with every clip given another clip's dials: equal to diff means the dials are ignored
+                c2 = list(c); c2[4] = c[4].roll(1, 0)
+                m["diff_shuf"] += F.mse_loss(den(sample=train_sched.add_noise(f, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B, **kw(c2))[0], target_of(f, noise)).item() * B
             if i < 2 * a.batch:
                 for g, r in zip(to_aa(f), to_aa(sample(c, B, a.guidance))):
                     e, hc, hr = head_metrics(g, r); m["joint_err"].append(e); m["head_corr"].append(hc); m["head_ratio"].append(hr)
@@ -261,7 +271,7 @@ def evaluate(n=256):
         for g, r in zip(to_aa(f), to_aa(rst)):
             e, hc, hr = head_metrics(g, r); m["joint_err"].append(e); m["head_corr"].append(hc); m["head_ratio"].append(hr)
     vae.train(); den.train()
-    return dict(rec=m["rec"] / len(idx), diff=m["diff"] / len(idx), joint_err=float(np.mean(m["joint_err"])), head_corr=float(np.nanmean(m["head_corr"])), head_ratio=float(np.mean(m["head_ratio"])))
+    return dict(rec=m["rec"] / len(idx), diff=m["diff"] / len(idx), diff_shuf=m["diff_shuf"] / len(idx), joint_err=float(np.mean(m["joint_err"])), head_corr=float(np.nanmean(m["head_corr"])), head_ratio=float(np.mean(m["head_ratio"])))
 
 def save(path, epoch):
     torch.save(dict(vae=vae.state_dict(), denoiser=(ema if a.ema else den).state_dict(), latent_tokens=S, raw=a.raw, epoch=epoch, args=vars(a), mu=MU.cpu(), sd=SD.cpu(), person=PERSON), path)
