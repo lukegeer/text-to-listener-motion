@@ -58,8 +58,8 @@ ap.add_argument("--no-audio", action="store_true", help="zero the three AMUSE au
 ap.add_argument("--dial-loss", type=float, default=0, help="wide, x0, persona: weight of the realized-dial loss, the head speed and nod-band pitch std of the clean prediction against the person's own values (z-scored across people), so the dial input is needed to lower the loss; 0 = off")
 ap.add_argument("--dial-steps", type=int, default=0, help="with --dial-loss: score a short DDIM sample of this many steps (gradients through every step) instead of the clean prediction at a random noise level; 0 = clean prediction")
 ap.add_argument("--dial-batch", type=int, default=8, help="with --dial-steps: clips per training step that get the short sample")
-ap.add_argument("--dial-nstats", type=int, default=4, help="with --dial-loss: how many of the statistics (head speed, nod-band std, nod fraction, jitter) enter the loss, in that order")
-ap.add_argument("--nod-stat", default="frac", choices=["frac", "bursts"], help="with --dial-loss: the third statistic, frac = share of frames with a nod-band swing above 1.5 deg, bursts = soft count of separate nod bursts (active frames within 30 frames merge into one), per 10 s")
+ap.add_argument("--dial-nstats", type=int, default=0, help="with --dial-loss: how many of the statistics enter the loss (0 = all)")
+ap.add_argument("--dial-source", default="person", choices=["person", "clip"], help="person: the six per-person dials from dials.csv; clip: each clip's own per-part statistics (speed, rate, swing, jitter per part, z-scored across clips) are its dials and its dial-loss targets")
 ap.add_argument("--dial-noise", type=float, default=0, help="with --dial-loss: std of Gaussian noise added to the z-scored dial inputs during training (the targets stay the person's own), so the dial vector cannot serve as a person id; 0 = off")
 ap.add_argument("--frames", type=int, default=300, help="frames per chunk (300 for the 10 s listener chunks, 120 for the 4 s behavior windows)")
 a = ap.parse_args()
@@ -67,6 +67,10 @@ if a.arch == "wide": a.raw = True; a.norm = True
 torch.manual_seed(a.seed); np.random.seed(a.seed)
 PARTS = dict(all=list(range(55)), head=[12, 15], upper=[3, 6, 9, 13, 14, 16, 17, 18, 19, 20, 21] + list(range(25, 55)), lower=[0, 1, 2, 4, 5, 7, 8, 10, 11])
 JOINTS = PARTS[a.parts]; NF = 6 * len(JOINTS) + (3 if a.parts == "all" else 0)  # features per frame: 6D rotation per modeled joint, plus the root translation for the full body
+PART_JOINTS = {"head": [12, 15], "spine": [3, 6, 9], "arms": [16, 17, 18, 19], "hands": [20, 21]}
+STAT_PARTS = [(n, [JOINTS.index(j) for j in js]) for n, js in PART_JOINTS.items() if all(j in JOINTS for j in js)]
+STAT_NAMES = [f"{n}_{k}" for n, _ in STAT_PARTS for k in ("speed", "rate", "swing", "jitter")]
+ND = len(STAT_NAMES) if a.dial_source == "clip" else 6  # dial vector width
 def slot(j): return JOINTS.index(j) * 6 if j in JOINTS else None
 dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
@@ -139,7 +143,7 @@ if a.arch == "wide":
             s.both = a.persona and a.persona_mode == "both"; s.np = 4 + a.persona + s.both + a.text + a.still_gate
             if a.still_gate: s.gate = nn.Embedding(4, d)
             if a.text: s.text = nn.Linear(384, d)
-            if a.persona: s.dials = nn.Linear(6, d)
+            if a.persona: s.dials = nn.Linear(ND, d)
             if a.frame_audio: s.aud = nn.Sequential(nn.LayerNorm(768), nn.Linear(768, d))
             if a.coarse: s.crs = nn.Linear(NF, d)
             if s.both: s.person = nn.Embedding(N_PEOPLE + 1, d)  # person index 0 = unknown or dropped
@@ -211,7 +215,7 @@ def coarse_of(f):  # (B,T,NF) -> the part below a.coarse Hz along time, the post
 def conds_of(idx, drop, noise=0.0):
     idx = np.sort(idx); c = [torch.from_numpy(af[k][idx]).to(dev)[:, None, :] if af is not None else torch.zeros(len(idx), 1, 256, device=dev) for k in ("con", "emo", "sty")]
     c.append(torch.tensor([PERSON.get(rows[i]["participant"], 0) for i in idx], device=dev))
-    c.append(torch.from_numpy(np.stack([DIALS.get(rows[i]["participant"], np.zeros(6, np.float32)) for i in idx])).to(dev))
+    c.append(CLIPZ[idx] if a.dial_source == "clip" else torch.from_numpy(np.stack([DIALS.get(rows[i]["participant"], np.zeros(6, np.float32)) for i in idx])).to(dev))
     c.append(torch.from_numpy(np.ascontiguousarray(FA[idx])).to(dev).float() if a.frame_audio else torch.zeros(len(idx), 1, 1, device=dev))
     c.append(torch.from_numpy(TX[idx]).to(dev) if a.text else torch.zeros(len(idx), 1, device=dev))
     c.append(torch.from_numpy(GATE[idx]).to(dev))
@@ -224,37 +228,43 @@ def conds_of(idx, drop, noise=0.0):
              torch.where(keep((len(idx),)) > 0, c[7], torch.full_like(c[7], 3)), c[8]]
     return c
 def kw(c): return dict(person=c[3], dials=c[4], frame_audio=c[5], text=c[6], gate=c[7], coarse=c[8]) if a.arch == "wide" else {}
-def stats_of(x):  # (B,T,NF) normalized features -> (B,4) head speed in deg per frame (neck plus head), nod-band (1-4 Hz) pitch std in deg, soft nod fraction, jitter (share of pitch-velocity power above 4 Hz), differentiable
+def stats_of(x):  # (B,T,NF) normalized features -> (B, 4*parts): per part the speed (deg per frame), rate (soft count of 1-4 Hz peaks above 1.5 deg), swing (p99 of the 1-4 Hz motion, deg), jitter (share of angle-velocity power above 4 Hz); differentiable
     f = x * SD + MU; B = f.shape[0]; m = p3d.rotation_6d_to_matrix(f[..., :6 * len(JOINTS)].reshape(B, T, len(JOINTS), 6))
-    i12, i15 = JOINTS.index(12), JOINTS.index(15)
-    ang = lambda j: torch.rad2deg(2 * torch.asin(((m[:, 1:, j] - m[:, :-1, j]).flatten(-2).norm(dim=-1) / (2 * 2 ** 0.5)).clamp(max=1 - 1e-6)))  # geodesic angle, safe at 0
-    sp = (ang(i12) + ang(i15)).mean(1)
-    pitch = torch.rad2deg(p3d.matrix_to_euler_angles(m[:, :, i12] @ m[:, :, i15], "XYZ")[..., 0])
-    P = torch.fft.rfft(pitch, dim=1); k = torch.arange(P.shape[1], device=dev) * 30 / T; band = torch.fft.irfft(P * ((k >= 1) & (k <= 4)), n=T, dim=1)
-    V = torch.fft.rfft(pitch[:, 1:] - pitch[:, :-1], dim=1).abs() ** 2; kv = torch.arange(V.shape[1], device=dev) * 30 / (T - 1); hf = V[:, kv > 4].sum(1) / (V.sum(1) + 1e-9)
-    act = torch.sigmoid((band.abs() - 1.5) / 0.3)  # (B,T) soft "nodding now"
-    if a.nod_stat == "bursts":
-        burst = F.max_pool1d(act[:, None], 31, stride=1, padding=15)[:, 0]; nod = F.relu(burst[:, 1:] - burst[:, :-1]).sum(1) + burst[:, 0]  # rising edges = separate bursts
-    else: nod = act.mean(1)
-    return torch.stack([sp, band.std(1), nod, hf], 1)
-TGT = torch.full((len(rows), 4), float("nan"), device=dev)  # per chunk: the person's mean head stats over their listen chunks, z-scored across people
-if a.dial_loss:
-    assert a.arch == "wide" and a.pred == "x0" and a.persona and 12 in JOINTS and 15 in JOINTS
-    per = {}
+    eul = torch.rad2deg(p3d.matrix_to_euler_angles(m, "XYZ"))  # (B,T,J,3)
+    k = torch.arange(T // 2 + 1, device=dev) * 30 / T; kv = torch.arange((T - 1) // 2 + 1, device=dev) * 30 / (T - 1); out = []
+    for _, js in STAT_PARTS:
+        sp = sum(torch.rad2deg(2 * torch.asin(((m[:, 1:, j] - m[:, :-1, j]).flatten(-2).norm(dim=-1) / (2 * 2 ** 0.5)).clamp(max=1 - 1e-6))) for j in js).mean(1)  # geodesic angle per frame, safe at 0
+        e = eul[:, :, js].reshape(B, T, -1); E = torch.fft.rfft(e, dim=1)
+        band = torch.fft.irfft(E * ((k >= 1) & (k <= 4))[None, :, None], n=T, dim=1).norm(dim=-1)  # (B,T) rhythmic motion size
+        act = torch.sigmoid((band - 1.5) / 0.3); up = torch.sigmoid((band[:, 1:-1] - band[:, :-2]) / 0.2); dn = torch.sigmoid((band[:, 1:-1] - band[:, 2:]) / 0.2)
+        rate = (act[:, 1:-1] * up * dn).sum(1); swing = torch.quantile(band, 0.99, dim=1)
+        V = torch.fft.rfft(e[:, 1:] - e[:, :-1], dim=1).abs().pow(2).sum(-1); jit = V[:, kv > 4].sum(1) / (V.sum(1) + 1e-9)
+        out += [sp, rate, swing, jit]
+    return torch.stack(out, 1)
+TGT = torch.full((len(rows), len(STAT_NAMES)), float("nan"), device=dev)  # per chunk: the dial-loss target, z-scored; person = the person's mean over their listen chunks, clip = the chunk's own
+CLIPZ = torch.zeros((len(rows), ND), device=dev)
+if a.dial_loss or a.dial_source == "clip":
+    assert a.arch == "wide" and a.pred == "x0" and a.persona
+    per = {}; st_all = torch.zeros((len(rows), len(STAT_NAMES)))
     with torch.no_grad():
         allidx = np.concatenate([tr_idx, te_idx])
         for i in range(0, len(allidx), 200):
-            b = np.sort(allidx[i:i + 200]); st = stats_of(feats_of(b)).cpu().numpy()
-            for j, v in zip(b, st): per.setdefault(rows[j]["participant"], []).append(v)
-    per = {p: np.mean(v, 0) for p, v in per.items()}; P_ = np.stack(list(per.values())); TMU, TSD = P_.mean(0), P_.std(0)
-    for i, r in enumerate(rows):
-        if r["participant"] in per: TGT[i] = torch.from_numpy((per[r["participant"]] - TMU) / TSD).to(dev).float()
-    print("dial loss targets: %d people, head speed %.3f +- %.3f deg/frame, nod band %.3f +- %.3f deg, nod frac %.3f +- %.3f, jitter %.3f +- %.3f" % (len(per), TMU[0], TSD[0], TMU[1], TSD[1], TMU[2], TSD[2], TMU[3], TSD[3]), flush=True)
+            b = np.sort(allidx[i:i + 200]); st = stats_of(feats_of(b)).cpu(); st_all[b] = st
+            for j, v in zip(b, st.numpy()): per.setdefault(rows[j]["participant"], []).append(v)
+    if a.dial_source == "clip":
+        S_ = st_all[allidx].numpy(); TMU, TSD = S_.mean(0), S_.std(0) + 1e-9
+        CLIPZ[allidx] = ((st_all[allidx] - torch.from_numpy(TMU)) / torch.from_numpy(TSD)).to(dev); TGT[allidx] = CLIPZ[allidx]
+        print("clip dials:", ", ".join("%s %.3f +- %.3f" % (n, TMU[i], TSD[i]) for i, n in enumerate(STAT_NAMES)), flush=True)
+    else:
+        per = {p: np.mean(v, 0) for p, v in per.items()}; P_ = np.stack(list(per.values())); TMU, TSD = P_.mean(0), P_.std(0)
+        for i, r in enumerate(rows):
+            if r["participant"] in per: TGT[i] = torch.from_numpy((per[r["participant"]] - TMU) / TSD).to(dev).float()
+        print("dial loss targets: %d people, " % len(per) + ", ".join("%s %.3f +- %.3f" % (n, TMU[i], TSD[i]) for i, n in enumerate(STAT_NAMES)), flush=True)
 def dial_loss_of(x0, b, c):  # z-scored stat error of the clean prediction, on clips whose dials were given (not dropped) and whose person has targets
     tgt = TGT[np.sort(b)]; ok = (c[4].abs().sum(1) > 0) & ~torch.isnan(tgt).any(1)
     if ok.sum() == 0: return x0.sum() * 0
     z = (stats_of(x0[ok]) - torch.from_numpy(TMU).to(dev).float()) / torch.from_numpy(TSD).to(dev).float()
-    return ((z - tgt[ok])[:, :a.dial_nstats] ** 2).mean()
+    return ((z - tgt[ok])[:, :a.dial_nstats or None] ** 2).mean()
 ID6 = torch.tensor([1.0, 0, 0, 0, 1, 0], device=dev)  # identity rotation in 6D
 def to_aa(f, fill=None):  # (B,300,NF) -> (B,300,55,3) axis-angle numpy; joints the model does not cover come from fill (B,300,55,3 axis-angle) or stay at identity
     f = f * SD + MU; B = f.shape[0]

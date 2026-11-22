@@ -35,7 +35,7 @@ dr = {r["participant"]: r for r in csv.DictReader(open(Path(a.ft) / "dials.csv")
 MEAN = np.array([np.mean([float(r[n]) for r in dr.values()]) for n in NAMES]); STD = np.array([np.std([float(r[n]) for r in dr.values()]) for n in NAMES])
 def gen(idx, dial_override=None):
     c = conds_of(idx, 0.0)
-    if dial_override is not None: c[4] = torch.as_tensor(dial_override, dtype=torch.float32, device=dev).expand(len(idx), 6).clone()
+    if dial_override is not None: c[4] = torch.as_tensor(dial_override, dtype=torch.float32, device=dev).expand(len(idx), -1).clone()
     return to_aa(sample(c, len(idx), a.guidance))
 # 1. commanded vs realized across held-out people
 by_p = {}
@@ -51,7 +51,7 @@ print("realized mean / real mean:", {n: "%.2f/%.2f" % (made[:, k].mean(), real[:
 res = dict(mode=mode, ckpt=ckpt, people=people, corr=corr, real=real.tolist(), made=made.tolist())
 # 2. dial sweep on 16 held-out chunks
 if mode == "persona":
-    idx = te_idx[::max(1, len(te_idx) // 16)][:16]; base = np.stack([DIALS[rows[i]["participant"]] for i in np.sort(idx)]); sweep = {}
+    idx = te_idx[::max(1, len(te_idx) // 16)][:16]; base = conds_of(idx, 0.0)[4].cpu().numpy(); sweep = {}
     for k, n in enumerate(NAMES):
         vals = []
         for lv in (-2.0, 0.0, 2.0):
