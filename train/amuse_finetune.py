@@ -57,6 +57,7 @@ ap.add_argument("--no-audio", action="store_true", help="zero the three AMUSE au
 ap.add_argument("--dial-loss", type=float, default=0, help="wide, x0, persona: weight of the realized-dial loss, the head speed and nod-band pitch std of the clean prediction against the person's own values (z-scored across people), so the dial input is needed to lower the loss; 0 = off")
 ap.add_argument("--dial-steps", type=int, default=0, help="with --dial-loss: score a short DDIM sample of this many steps (gradients through every step) instead of the clean prediction at a random noise level; 0 = clean prediction")
 ap.add_argument("--dial-batch", type=int, default=8, help="with --dial-steps: clips per training step that get the short sample")
+ap.add_argument("--dial-nstats", type=int, default=4, help="with --dial-loss: how many of the statistics (head speed, nod-band std, nod fraction, jitter) enter the loss, in that order")
 ap.add_argument("--dial-noise", type=float, default=0, help="with --dial-loss: std of Gaussian noise added to the z-scored dial inputs during training (the targets stay the person's own), so the dial vector cannot serve as a person id; 0 = off")
 ap.add_argument("--frames", type=int, default=300, help="frames per chunk (300 for the 10 s listener chunks, 120 for the 4 s behavior windows)")
 a = ap.parse_args()
@@ -247,7 +248,7 @@ def dial_loss_of(x0, b, c):  # z-scored stat error of the clean prediction, on c
     tgt = TGT[np.sort(b)]; ok = (c[4].abs().sum(1) > 0) & ~torch.isnan(tgt).any(1)
     if ok.sum() == 0: return x0.sum() * 0
     z = (stats_of(x0[ok]) - torch.from_numpy(TMU).to(dev).float()) / torch.from_numpy(TSD).to(dev).float()
-    return ((z - tgt[ok]) ** 2).mean()
+    return ((z - tgt[ok])[:, :a.dial_nstats] ** 2).mean()
 ID6 = torch.tensor([1.0, 0, 0, 0, 1, 0], device=dev)  # identity rotation in 6D
 def to_aa(f, fill=None):  # (B,300,NF) -> (B,300,55,3) axis-angle numpy; joints the model does not cover come from fill (B,300,55,3 axis-angle) or stay at identity
     f = f * SD + MU; B = f.shape[0]
