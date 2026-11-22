@@ -52,7 +52,7 @@ res = dict(mode=mode, ckpt=ckpt, people=people, corr=corr, real=real.tolist(), m
 # 2. dial sweep on 16 held-out chunks
 if mode == "persona":
     idx = te_idx[::max(1, len(te_idx) // 16)][:16]; base = conds_of(idx, 0.0)[4].cpu().numpy(); sweep = {}
-    for k, n in enumerate(NAMES):
+    for k, n in enumerate(NAMES[:base.shape[1]]):  # per-clip dials have fewer slots
         vals = []
         for lv in (-2.0, 0.0, 2.0):
             d = base.copy(); d[:, k] = lv
