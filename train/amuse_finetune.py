@@ -41,6 +41,7 @@ ap.add_argument("--persona-mode", default="both", choices=["both", "dials"], hel
 ap.add_argument("--frame-audio", action="store_true", help="wide only: add the per-frame wav2vec feature (frame_audio.npy) to every frame token, dropped like the other conditions")
 ap.add_argument("--text", action="store_true", help="wide only: a token from the sentence embedding of the chunk's behavior description (text_feats.npy), dropped like the other conditions")
 ap.add_argument("--steps", type=int, default=0, help="sampling steps (0 = AMUSE's 50)"); ap.add_argument("--eta", type=float, default=-1, help="DDIM eta (negative = AMUSE's)")
+ap.add_argument("--smooth", type=float, default=0, help="raw only: low-pass the sampled motion along time at this many Hz before returning it (sampling-time jitter removal); 0 = off")
 ap.add_argument("--final", default="x0", choices=["x0", "sample"], help="x0: return the clean prediction of the last step (a conditional mean); sample: the last sample itself")
 ap.add_argument("--cond-frames", action="store_true", help="wide: add the summed time and condition tokens to every frame token as well as keeping them as prefix tokens")
 ap.add_argument("--cross-attn", action="store_true", help="wide: frame tokens self-attend among themselves and cross-attend to the time and condition tokens in every layer (decoder layers)")
@@ -276,6 +277,7 @@ def sample(conds, B, guidance):
         e_u = den(sample=z, timestep=t, con_hidden=zero[0], emo_hidden=zero[1], sty_hidden=zero[2], lengths=[T] * B, **kw(zero))[0]
         out = sched.step(e_u + guidance * (e_c - e_u), t, z, eta=model.eta if a.eta < 0 else a.eta); z = out.prev_sample
     if a.pred == "x0" and a.final == "x0": z = out.pred_original_sample  # the clean prediction, not the last step's sample with its residual noise
+    if a.smooth and a.raw: Z = torch.fft.rfft(z, dim=1); Z[:, int(a.smooth * T / 30) + 1:] = 0; z = torch.fft.irfft(Z, n=T, dim=1)
     return z if a.raw else decode(z.permute(1, 0, 2), B)
 
 def short_sample(conds, B, steps):  # a few DDIM steps from noise with gradients kept, the clean prediction of the last step, like sample() with --final x0
