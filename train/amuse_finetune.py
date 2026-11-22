@@ -58,6 +58,7 @@ ap.add_argument("--dial-loss", type=float, default=0, help="wide, x0, persona: w
 ap.add_argument("--dial-steps", type=int, default=0, help="with --dial-loss: score a short DDIM sample of this many steps (gradients through every step) instead of the clean prediction at a random noise level; 0 = clean prediction")
 ap.add_argument("--dial-batch", type=int, default=8, help="with --dial-steps: clips per training step that get the short sample")
 ap.add_argument("--dial-nstats", type=int, default=4, help="with --dial-loss: how many of the statistics (head speed, nod-band std, nod fraction, jitter) enter the loss, in that order")
+ap.add_argument("--nod-stat", default="frac", choices=["frac", "bursts"], help="with --dial-loss: the third statistic, frac = share of frames with a nod-band swing above 1.5 deg, bursts = soft count of separate nod bursts (active frames within 30 frames merge into one), per 10 s")
 ap.add_argument("--dial-noise", type=float, default=0, help="with --dial-loss: std of Gaussian noise added to the z-scored dial inputs during training (the targets stay the person's own), so the dial vector cannot serve as a person id; 0 = off")
 ap.add_argument("--frames", type=int, default=300, help="frames per chunk (300 for the 10 s listener chunks, 120 for the 4 s behavior windows)")
 a = ap.parse_args()
@@ -230,7 +231,11 @@ def stats_of(x):  # (B,T,NF) normalized features -> (B,4) head speed in deg per 
     pitch = torch.rad2deg(p3d.matrix_to_euler_angles(m[:, :, i12] @ m[:, :, i15], "XYZ")[..., 0])
     P = torch.fft.rfft(pitch, dim=1); k = torch.arange(P.shape[1], device=dev) * 30 / T; band = torch.fft.irfft(P * ((k >= 1) & (k <= 4)), n=T, dim=1)
     V = torch.fft.rfft(pitch[:, 1:] - pitch[:, :-1], dim=1).abs() ** 2; kv = torch.arange(V.shape[1], device=dev) * 30 / (T - 1); hf = V[:, kv > 4].sum(1) / (V.sum(1) + 1e-9)
-    return torch.stack([sp, band.std(1), torch.sigmoid((band.abs() - 1.5) / 0.3).mean(1), hf], 1)
+    act = torch.sigmoid((band.abs() - 1.5) / 0.3)  # (B,T) soft "nodding now"
+    if a.nod_stat == "bursts":
+        burst = F.max_pool1d(act[:, None], 31, stride=1, padding=15)[:, 0]; nod = F.relu(burst[:, 1:] - burst[:, :-1]).sum(1) + burst[:, 0]  # rising edges = separate bursts
+    else: nod = act.mean(1)
+    return torch.stack([sp, band.std(1), nod, hf], 1)
 TGT = torch.full((len(rows), 4), float("nan"), device=dev)  # per chunk: the person's mean head stats over their listen chunks, z-scored across people
 if a.dial_loss:
     assert a.arch == "wide" and a.pred == "x0" and a.persona and 12 in JOINTS and 15 in JOINTS
