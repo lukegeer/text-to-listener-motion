@@ -57,6 +57,7 @@ ap.add_argument("--no-audio", action="store_true", help="zero the three AMUSE au
 ap.add_argument("--dial-loss", type=float, default=0, help="wide, x0, persona: weight of the realized-dial loss, the head speed and nod-band pitch std of the clean prediction against the person's own values (z-scored across people), so the dial input is needed to lower the loss; 0 = off")
 ap.add_argument("--dial-steps", type=int, default=0, help="with --dial-loss: score a short DDIM sample of this many steps (gradients through every step) instead of the clean prediction at a random noise level; 0 = clean prediction")
 ap.add_argument("--dial-batch", type=int, default=8, help="with --dial-steps: clips per training step that get the short sample")
+ap.add_argument("--dial-noise", type=float, default=0, help="with --dial-loss: std of Gaussian noise added to the z-scored dial inputs during training (the targets stay the person's own), so the dial vector cannot serve as a person id; 0 = off")
 ap.add_argument("--frames", type=int, default=300, help="frames per chunk (300 for the 10 s listener chunks, 120 for the 4 s behavior windows)")
 a = ap.parse_args()
 if a.arch == "wide": a.raw = True; a.norm = True
@@ -204,7 +205,7 @@ if a.still_gate:
     print("still gate classes:", np.bincount(GATE[tr_idx], minlength=3).tolist(), flush=True)
 def coarse_of(f):  # (B,T,NF) -> the part below a.coarse Hz along time, the posture and slow turns the backbone makes; the detail is what is left
     F_ = torch.fft.rfft(f, dim=1); F_[:, int(a.coarse * T / 30) + 1:] = 0; return torch.fft.irfft(F_, n=T, dim=1)
-def conds_of(idx, drop):
+def conds_of(idx, drop, noise=0.0):
     idx = np.sort(idx); c = [torch.from_numpy(af[k][idx]).to(dev)[:, None, :] if af is not None else torch.zeros(len(idx), 1, 256, device=dev) for k in ("con", "emo", "sty")]
     c.append(torch.tensor([PERSON.get(rows[i]["participant"], 0) for i in idx], device=dev))
     c.append(torch.from_numpy(np.stack([DIALS.get(rows[i]["participant"], np.zeros(6, np.float32)) for i in idx])).to(dev))
@@ -213,21 +214,23 @@ def conds_of(idx, drop):
     c.append(torch.from_numpy(GATE[idx]).to(dev))
     c.append(coarse_of(feats_of(idx)) if a.coarse else torch.zeros(len(idx), 1, 1, device=dev))  # never dropped
     if a.no_audio: c[:3] = [torch.zeros_like(x) for x in c[:3]]
+    if noise > 0: c[4] = c[4] + noise * torch.randn_like(c[4]) * (c[4].abs().sum(1, keepdim=True) > 0)  # people without dials stay at zero
     if drop > 0:
         keep = lambda shape: (torch.rand(shape, device=dev) >= drop).float()
         c = [x * keep((len(idx), 1, 1)) for x in c[:3]] + [c[3] * keep((len(idx),)).long(), c[4] * keep((len(idx), 1)), c[5] * keep((len(idx), 1, 1)), c[6] * keep((len(idx), 1)),
              torch.where(keep((len(idx),)) > 0, c[7], torch.full_like(c[7], 3)), c[8]]
     return c
 def kw(c): return dict(person=c[3], dials=c[4], frame_audio=c[5], text=c[6], gate=c[7], coarse=c[8]) if a.arch == "wide" else {}
-def stats_of(x):  # (B,T,NF) normalized features -> (B,2) head speed in deg per frame (neck plus head) and nod-band (1-4 Hz) pitch std in deg, differentiable
+def stats_of(x):  # (B,T,NF) normalized features -> (B,4) head speed in deg per frame (neck plus head), nod-band (1-4 Hz) pitch std in deg, soft nod fraction, jitter (share of pitch-velocity power above 4 Hz), differentiable
     f = x * SD + MU; B = f.shape[0]; m = p3d.rotation_6d_to_matrix(f[..., :6 * len(JOINTS)].reshape(B, T, len(JOINTS), 6))
     i12, i15 = JOINTS.index(12), JOINTS.index(15)
     ang = lambda j: torch.rad2deg(2 * torch.asin(((m[:, 1:, j] - m[:, :-1, j]).flatten(-2).norm(dim=-1) / (2 * 2 ** 0.5)).clamp(max=1 - 1e-6)))  # geodesic angle, safe at 0
     sp = (ang(i12) + ang(i15)).mean(1)
     pitch = torch.rad2deg(p3d.matrix_to_euler_angles(m[:, :, i12] @ m[:, :, i15], "XYZ")[..., 0])
     P = torch.fft.rfft(pitch, dim=1); k = torch.arange(P.shape[1], device=dev) * 30 / T; band = torch.fft.irfft(P * ((k >= 1) & (k <= 4)), n=T, dim=1)
-    return torch.stack([sp, band.std(1), torch.sigmoid((band.abs() - 1.5) / 0.3).mean(1)], 1)
-TGT = torch.full((len(rows), 3), float("nan"), device=dev)  # per chunk: the person's mean head stats over their listen chunks, z-scored across people
+    V = torch.fft.rfft(pitch[:, 1:] - pitch[:, :-1], dim=1).abs() ** 2; kv = torch.arange(V.shape[1], device=dev) * 30 / (T - 1); hf = V[:, kv > 4].sum(1) / (V.sum(1) + 1e-9)
+    return torch.stack([sp, band.std(1), torch.sigmoid((band.abs() - 1.5) / 0.3).mean(1), hf], 1)
+TGT = torch.full((len(rows), 4), float("nan"), device=dev)  # per chunk: the person's mean head stats over their listen chunks, z-scored across people
 if a.dial_loss:
     assert a.arch == "wide" and a.pred == "x0" and a.persona and 12 in JOINTS and 15 in JOINTS
     per = {}
@@ -239,7 +242,7 @@ if a.dial_loss:
     per = {p: np.mean(v, 0) for p, v in per.items()}; P_ = np.stack(list(per.values())); TMU, TSD = P_.mean(0), P_.std(0)
     for i, r in enumerate(rows):
         if r["participant"] in per: TGT[i] = torch.from_numpy((per[r["participant"]] - TMU) / TSD).to(dev).float()
-    print("dial loss targets: %d people, head speed %.3f +- %.3f deg/frame, nod band %.3f +- %.3f deg, nod frac %.3f +- %.3f" % (len(per), TMU[0], TSD[0], TMU[1], TSD[1], TMU[2], TSD[2]), flush=True)
+    print("dial loss targets: %d people, head speed %.3f +- %.3f deg/frame, nod band %.3f +- %.3f deg, nod frac %.3f +- %.3f, jitter %.3f +- %.3f" % (len(per), TMU[0], TSD[0], TMU[1], TSD[1], TMU[2], TSD[2], TMU[3], TSD[3]), flush=True)
 def dial_loss_of(x0, b, c):  # z-scored stat error of the clean prediction, on clips whose dials were given (not dropped) and whose person has targets
     tgt = TGT[np.sort(b)]; ok = (c[4].abs().sum(1) > 0) & ~torch.isnan(tgt).any(1)
     if ok.sum() == 0: return x0.sum() * 0
@@ -349,7 +352,7 @@ for epoch in range(start, a.epochs):
     for i in range(0, len(perm) - a.batch + 1, a.batch):
         b = perm[i:i + a.batch]; f = feats_of(b); B = len(b)
         if a.raw:
-            noise = torch.randn_like(f); t = torch.randint(0, nsc["num_train_timesteps"], (B,), device=dev); c = conds_of(b, a.cond_drop)
+            noise = torch.randn_like(f); t = torch.randint(0, nsc["num_train_timesteps"], (B,), device=dev); c = conds_of(b, a.cond_drop, a.dial_noise)
             pred = den(sample=train_sched.add_noise(f, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B, **kw(c))[0]
             assert pred.shape == f.shape, pred.shape
             tgt = target_of(f, noise); diff = F.mse_loss(pred, tgt)
@@ -364,7 +367,7 @@ for epoch in range(start, a.epochs):
             loss = diff
             if a.dial_loss:
                 if a.dial_steps:
-                    b8 = np.sort(b)[:a.dial_batch]; c8 = conds_of(b8, 0.0); dl = dial_loss_of(short_sample(c8, len(b8), a.dial_steps), b8, c8)
+                    b8 = np.sort(b)[:a.dial_batch]; c8 = conds_of(b8, 0.0, a.dial_noise); dl = dial_loss_of(short_sample(c8, len(b8), a.dial_steps), b8, c8)
                 else: dl = dial_loss_of(pred, b, c)
                 loss = loss + a.dial_loss * dl; agg["dial"] += dl.item()
             opt.zero_grad(set_to_none=True); loss.backward(); opt.step()
