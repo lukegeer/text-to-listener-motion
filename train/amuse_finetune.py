@@ -69,7 +69,7 @@ PARTS = dict(all=list(range(55)), head=[12, 15], upper=[3, 6, 9, 13, 14, 16, 17,
 JOINTS = PARTS[a.parts]; NF = 6 * len(JOINTS) + (3 if a.parts == "all" else 0)  # features per frame: 6D rotation per modeled joint, plus the root translation for the full body
 PART_JOINTS = {"head": [12, 15], "spine": [3, 6, 9], "arms": [16, 17, 18, 19], "hands": [20, 21]}
 STAT_PARTS = [(n, [JOINTS.index(j) for j in js]) for n, js in PART_JOINTS.items() if all(j in JOINTS for j in js)]
-STAT_NAMES = [f"{n}_{k}" for n, _ in STAT_PARTS for k in ("speed", "rate", "swing", "jitter")]
+STAT_NAMES = [f"{n}_{k}" for n, _ in STAT_PARTS for k in ("speed", "rate_pitch", "swing_pitch", "rate_yaw", "swing_yaw", "rate_roll", "swing_roll", "jitter")]
 ND = len(STAT_NAMES) if a.dial_source == "clip" else 6  # dial vector width
 def slot(j): return JOINTS.index(j) * 6 if j in JOINTS else None
 dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -228,18 +228,18 @@ def conds_of(idx, drop, noise=0.0):
              torch.where(keep((len(idx),)) > 0, c[7], torch.full_like(c[7], 3)), c[8]]
     return c
 def kw(c): return dict(person=c[3], dials=c[4], frame_audio=c[5], text=c[6], gate=c[7], coarse=c[8]) if a.arch == "wide" else {}
-def stats_of(x):  # (B,T,NF) normalized features -> (B, 4*parts): per part the speed (deg per frame), rate (soft count of 1-4 Hz peaks above 1.5 deg), swing (p99 of the 1-4 Hz motion, deg), jitter (share of angle-velocity power above 4 Hz); differentiable
+def stats_of(x):  # (B,T,NF) normalized features -> (B, 8*parts): per part the speed (deg per frame), then per axis (pitch, yaw, roll summed over the part's joints) the rate (soft count of 1-4 Hz peaks above 1.5 deg) and swing (p99 of the 1-4 Hz motion, deg), then jitter (share of angle-velocity power above 4 Hz); differentiable
     f = x * SD + MU; B = f.shape[0]; m = p3d.rotation_6d_to_matrix(f[..., :6 * len(JOINTS)].reshape(B, T, len(JOINTS), 6))
     eul = torch.rad2deg(p3d.matrix_to_euler_angles(m, "XYZ"))  # (B,T,J,3)
     k = torch.arange(T // 2 + 1, device=dev) * 30 / T; kv = torch.arange((T - 1) // 2 + 1, device=dev) * 30 / (T - 1); out = []
     for _, js in STAT_PARTS:
         sp = sum(torch.rad2deg(2 * torch.asin(((m[:, 1:, j] - m[:, :-1, j]).flatten(-2).norm(dim=-1) / (2 * 2 ** 0.5)).clamp(max=1 - 1e-6))) for j in js).mean(1)  # geodesic angle per frame, safe at 0
-        e = eul[:, :, js].reshape(B, T, -1); E = torch.fft.rfft(e, dim=1)
-        band = torch.fft.irfft(E * ((k >= 1) & (k <= 4))[None, :, None], n=T, dim=1).norm(dim=-1)  # (B,T) rhythmic motion size
+        e = eul[:, :, js].sum(2); E = torch.fft.rfft(e, dim=1)  # (B,T,3) the part's angles per axis
+        band = torch.fft.irfft(E * ((k >= 1) & (k <= 4))[None, :, None], n=T, dim=1).abs()  # (B,T,3) rhythmic motion size per axis
         act = torch.sigmoid((band - 1.5) / 0.3); up = torch.sigmoid((band[:, 1:-1] - band[:, :-2]) / 0.2); dn = torch.sigmoid((band[:, 1:-1] - band[:, 2:]) / 0.2)
-        rate = (act[:, 1:-1] * up * dn).sum(1); swing = torch.quantile(band, 0.99, dim=1)
+        rate = (act[:, 1:-1] * up * dn).sum(1); swing = torch.quantile(band, 0.99, dim=1)  # (B,3) each
         V = torch.fft.rfft(e[:, 1:] - e[:, :-1], dim=1).abs().pow(2).sum(-1); jit = V[:, kv > 4].sum(1) / (V.sum(1) + 1e-9)
-        out += [sp, rate, swing, jit]
+        out += [sp, rate[:, 0], swing[:, 0], rate[:, 1], swing[:, 1], rate[:, 2], swing[:, 2], jit]
     return torch.stack(out, 1)
 TGT = torch.full((len(rows), len(STAT_NAMES)), float("nan"), device=dev)  # per chunk: the dial-loss target, z-scored; person = the person's mean over their listen chunks, clip = the chunk's own
 CLIPZ = torch.zeros((len(rows), ND), device=dev)
