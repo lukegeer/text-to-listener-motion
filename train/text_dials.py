@@ -56,7 +56,7 @@ name = "sentence-transformers/all-MiniLM-L6-v2"; tok = AutoTokenizer.from_pretra
 class Enc(nn.Module):
     def __init__(s): super().__init__(); s.m = AutoModel.from_pretrained(name); s.head = nn.Linear(384, ND_)
     def forward(s, sents):
-        b = tok(sents, padding=True, truncation=True, max_length=160, return_tensors="pt").to(dev); h = s.m(**b).last_hidden_state; m = b["attention_mask"][..., None].float()
+        b = tok(sents, padding=True, truncation=True, max_length=256, return_tensors="pt").to(dev); h = s.m(**b).last_hidden_state; m = b["attention_mask"][..., None].float()
         return s.head((h * m).sum(1) / m.sum(1))
 enc = Enc().to(dev); opt = torch.optim.AdamW([dict(params=enc.m.parameters(), lr=3e-5), dict(params=enc.head.parameters(), lr=1e-3)])
 EPOCHS, BS = 4, 64
