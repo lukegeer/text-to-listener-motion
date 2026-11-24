@@ -58,6 +58,10 @@ ap.add_argument("--no-audio", action="store_true", help="zero the three AMUSE au
 ap.add_argument("--dial-loss", type=float, default=0, help="wide, x0, persona: weight of the realized-dial loss, the head speed and nod-band pitch std of the clean prediction against the person's own values (z-scored across people), so the dial input is needed to lower the loss; 0 = off")
 ap.add_argument("--dial-steps", type=int, default=0, help="with --dial-loss: score a short DDIM sample of this many steps (gradients through every step) instead of the clean prediction at a random noise level; 0 = clean prediction")
 ap.add_argument("--dial-batch", type=int, default=8, help="with --dial-steps: clips per training step that get the short sample")
+ap.add_argument("--pen-loss", type=float, default=0, help="with --dial-steps: weight on the penetration penalty, the wrists of the short sample charged per meter they sit closer than 8 cm in front of the spine line while inside the trunk's outline (forward kinematics as in --pose-stats)")
+ap.add_argument("--style-code", type=int, default=0, help="wide: width of a learned style code, a small encoder reads the real clip into this many numbers that go in as one more token; dropped per clip with --code-drop so the dials stay in charge")
+ap.add_argument("--code-drop", type=float, default=0.5, help="share of training clips whose style code is zeroed")
+ap.add_argument("--code-zero", action="store_true", help="evaluation: feed a zero style code instead of the clip's own")
 ap.add_argument("--dial-nstats", type=int, default=0, help="with --dial-loss: how many of the statistics enter the loss (0 = all)")
 ap.add_argument("--dial-source", default="person", choices=["person", "clip"], help="person: the six per-person dials from dials.csv; clip: each clip's own per-part statistics (speed, rate, swing, jitter per part, z-scored across clips) are its dials and its dial-loss targets")
 ap.add_argument("--trait-stats", action="store_true", help="with --dial-source clip: two trait-shaped statistics join the dials and the dial loss, the share of still frames (body speed under 0.1 deg per frame, when the model covers the body) and the regularity of the head's nod rhythm (peakiness of the 1-4 Hz pitch spectrum)")
@@ -88,7 +92,7 @@ DIAL_NAMES = STAT_NAMES + (["valence", "arousal"] if a.emotion else [])
 ND = len(DIAL_NAMES) if a.dial_source == "clip" else 6  # dial vector width
 def slot(j): return JOINTS.index(j) * 6 if j in JOINTS else None
 dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-if a.pose_stats:  # SMPL-X body rest joints and parents for forward kinematics inside the statistics
+if a.pose_stats or a.pen_loss:  # SMPL-X body rest joints and parents for forward kinematics inside the statistics and the penalty
     _m = np.load(a.smplx, allow_pickle=True); _J = (_m["J_regressor"] @ _m["v_template"])[:22]; FK_PAR = _m["kintree_table"][0, :22].astype(int)
     _J[1:] -= _J[FK_PAR[1:]]; FK_OFF = torch.tensor(_J, device=dev).float()
 out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
@@ -158,18 +162,21 @@ if a.arch == "wide":
             super().__init__(); s.d = d
             s.inp = nn.Linear(NF, d); s.outp = nn.Linear(d, NF); s.cond = nn.ModuleList([nn.Linear(256, d) for _ in range(3)])
             s.time = nn.Sequential(nn.Linear(d, d), nn.SiLU(), nn.Linear(d, d))
-            s.both = a.persona and a.persona_mode == "both"; s.np = 4 + a.persona + s.both + a.text + a.still_gate
+            s.both = a.persona and a.persona_mode == "both"; s.np = 4 + a.persona + s.both + a.text + a.still_gate + bool(a.style_code)
             if a.still_gate: s.gate = nn.Embedding(4, d)
             if a.text: s.text = nn.Linear(384, d)
             if a.persona: s.dials = nn.Linear(ND, d)
             if a.frame_audio: s.aud = nn.Sequential(nn.LayerNorm(768), nn.Linear(768, d))
             if a.coarse: s.crs = nn.Linear(NF, d)
             if s.both: s.person = nn.Embedding(N_PEOPLE + 1, d)  # person index 0 = unknown or dropped
+            if a.style_code: s.cenc = nn.Sequential(nn.Linear(NF, 64), nn.GELU(), nn.Linear(64, 64)); s.cout = nn.Linear(128, a.style_code); s.code = nn.Linear(a.style_code, d)
             pos = torch.arange(T + s.np)[:, None]; div = torch.exp(torch.arange(0, d, 2) * (-np.log(10000.0) / d))
             pe = torch.zeros(T + s.np, d); pe[:, 0::2] = torch.sin(pos * div); pe[:, 1::2] = torch.cos(pos * div); s.register_buffer("pe", pe)
             s.enc = nn.TransformerEncoder(nn.TransformerEncoderLayer(d, heads, 4 * d, 0.1, "gelu", batch_first=True, norm_first=True), L)
             if a.cross_attn: s.enc = nn.TransformerDecoder(nn.TransformerDecoderLayer(d, heads, 4 * d, 0.1, "gelu", batch_first=True, norm_first=True), L)
-        def forward(s, sample, timestep, con_hidden, emo_hidden, sty_hidden, lengths=None, person=None, dials=None, frame_audio=None, text=None, gate=None, coarse=None):
+        def encode(s, f):  # (B,T,NF) normalized features -> (B, style_code): per-frame features pooled by mean and std over time
+            h = s.cenc(f); return s.cout(torch.cat([h.mean(1), h.std(1)], -1))
+        def forward(s, sample, timestep, con_hidden, emo_hidden, sty_hidden, lengths=None, person=None, dials=None, frame_audio=None, text=None, gate=None, coarse=None, code=None):
             B = sample.shape[0]; t = torch.as_tensor(timestep, device=sample.device).expand(B).float()
             half = s.d // 2; fr = torch.exp(-np.log(10000.0) * torch.arange(half, device=sample.device) / half)
             te = s.time(torch.cat([torch.sin(t[:, None] * fr), torch.cos(t[:, None] * fr)], -1))[:, None]
@@ -178,6 +185,7 @@ if a.arch == "wide":
             if a.persona: toks.append(s.dials(dials)[:, None])
             if a.text: toks.append(s.text(text)[:, None])
             if a.still_gate: toks.append(s.gate(gate)[:, None])
+            if a.style_code: toks.append(s.code(code)[:, None])
             fr_tok = s.inp(sample) + (s.aud(frame_audio) if a.frame_audio else 0) + (s.crs(coarse) if a.coarse else 0)
             if a.cond_frames: fr_tok = fr_tok + torch.stack(toks, 0).sum(0)
             if a.cross_attn: return (s.outp(s.enc(fr_tok + s.pe[s.np:], torch.cat(toks, 1) + s.pe[:s.np])),)
@@ -238,14 +246,26 @@ def conds_of(idx, drop, noise=0.0):
     c.append(TXZ[idx] if a.dial_text else torch.from_numpy(TX[idx]).to(dev) if a.text else torch.zeros(len(idx), 1, device=dev))
     c.append(torch.from_numpy(GATE[idx]).to(dev))
     c.append(coarse_of(feats_of(idx)) if a.coarse else torch.zeros(len(idx), 1, 1, device=dev))  # never dropped
+    c.append(den.encode(feats_of(idx)) * (0.0 if a.code_zero else 1.0) if a.style_code else torch.zeros(len(idx), 1, device=dev))  # the clip's own style code
     if a.no_audio: c[:3] = [torch.zeros_like(x) for x in c[:3]]
     if noise > 0: c[4] = c[4] + noise * torch.randn_like(c[4]) * (c[4].abs().sum(1, keepdim=True) > 0)  # people without dials stay at zero
     if drop > 0:
         keep = lambda shape: (torch.rand(shape, device=dev) >= drop).float()
         c = [x * keep((len(idx), 1, 1)) for x in c[:3]] + [c[3] * keep((len(idx),)).long(), c[4] * keep((len(idx), 1)), c[5] * keep((len(idx), 1, 1)), c[6] * keep((len(idx), 1)),
-             torch.where(keep((len(idx),)) > 0, c[7], torch.full_like(c[7], 3)), c[8]]
+             torch.where(keep((len(idx),)) > 0, c[7], torch.full_like(c[7], 3)), c[8], c[9] * (torch.rand((len(idx), 1), device=dev) >= a.code_drop).float()]
     return c
-def kw(c): return dict(person=c[3], dials=c[4], frame_audio=c[5], text=c[6], gate=c[7], coarse=c[8]) if a.arch == "wide" else {}
+def kw(c): return dict(person=c[3], dials=c[4], frame_audio=c[5], text=c[6], gate=c[7], coarse=c[8], code=c[9]) if a.arch == "wide" else {}
+def fk_of(m):  # rotation matrices (B,T,21,3,3) of joints 1 to 21 -> the global rotations G (list of (B,T,3,3)) and positions P (B,T,22,3), the body in its own frame
+    B, T_ = m.shape[:2]; R = torch.cat([torch.eye(3, device=m.device).expand(B, T_, 1, 3, 3), m], 2); G = [R[:, :, 0]]; P = [torch.zeros(B, T_, 3, device=m.device)]
+    for j in range(1, 22): G.append(G[FK_PAR[j]] @ R[:, :, j]); P.append(P[FK_PAR[j]] + G[FK_PAR[j]] @ FK_OFF[j])
+    return G, torch.stack(P, 2)
+def pen_of(x):  # (B,T,NF) normalized features -> penetration, meters a wrist sits closer than 8 cm in front of the spine line while inside the trunk's outline (hips to neck, shoulder half-width plus 3 cm, not behind the back), mean over wrists and frames
+    f = x * SD + MU; B = f.shape[0]; _, P = fk_of(p3d.rotation_6d_to_matrix(f[..., :6 * len(JOINTS)].reshape(B, T, len(JOINTS), 6))[:, :, 1:22])
+    neck, pelv = P[:, :, 12], P[:, :, 0]; hw = (P[:, :, 16] - P[:, :, 17]).norm(dim=-1) / 2 + 0.03; pen = 0
+    for w in (20, 21):
+        q = P[:, :, w]; t = (q[..., 1] - pelv[..., 1]) / (neck[..., 1] - pelv[..., 1]).clamp_min(1e-3); dz = q[..., 2] - (pelv + t[..., None] * (neck - pelv))[..., 2]
+        inside = ((t > -0.35) & (t < 1.0) & (q[..., 0].abs() < hw) & (dz > -0.12)).float(); pen = pen + (F.relu(0.08 - dz) * inside).mean()
+    return pen / 2
 def stats_of(x):  # (B,T,NF) normalized features -> (B, 8*parts): per part the speed (deg per frame), then per axis (pitch, yaw, roll summed over the part's joints) the rate (soft count of 1-4 Hz peaks above 1.5 deg) and swing (p99 of the 1-4 Hz motion, deg), then jitter (share of angle-velocity power above 4 Hz); differentiable
     f = x * SD + MU; B = f.shape[0]; m = p3d.rotation_6d_to_matrix(f[..., :6 * len(JOINTS)].reshape(B, T, len(JOINTS), 6))
     eul = torch.rad2deg(p3d.matrix_to_euler_angles(m, "XYZ"))  # (B,T,J,3)
@@ -264,9 +284,7 @@ def stats_of(x):  # (B,T,NF) normalized features -> (B, 8*parts): per part the s
         hp = eul[:, :, [JOINTS.index(12), JOINTS.index(15)], 0].sum(2); mag = torch.fft.rfft(hp, dim=1).abs()[:, (k >= 1) & (k <= 4)]
         out.append(mag.max(1).values / (mag.mean(1) + 1e-9))
     if a.pose_stats:  # posture and contact from joint positions, the body in its own frame
-        R = torch.cat([torch.eye(3, device=x.device).expand(B, T, 1, 3, 3), m[:, :, 1:22]], 2); G = [R[:, :, 0]]; P = [torch.zeros(B, T, 3, device=x.device)]
-        for j in range(1, 22): G.append(G[FK_PAR[j]] @ R[:, :, j]); P.append(P[FK_PAR[j]] + G[FK_PAR[j]] @ FK_OFF[j])
-        P = torch.stack(P, 2); d = lambda i, j: (P[:, :, i] - P[:, :, j]).norm(dim=-1)
+        G, P = fk_of(m[:, :, 1:22]); d = lambda i, j: (P[:, :, i] - P[:, :, j]).norm(dim=-1)
         out.append(torch.sigmoid((0.15 - d(20, 21)) / 0.02).mean(1))  # share of frames with the wrists within 15 cm
         out.append((d(18, 19) / d(16, 17)).mean(1))  # elbow spread over shoulder width
         out.append(((P[:, :, 20, 1] + P[:, :, 21, 1]) / 2 - P[:, :, 9, 1]).mean(1))  # wrist height over the chest joint, m
@@ -449,7 +467,7 @@ log = open(out / "log.jsonl", "a")
 print("before:", json.dumps(evaluate()), flush=True)
 step = 0
 for epoch in range(start, a.epochs):
-    t0 = time.time(); perm = np.random.permutation(tr_idx); agg = dict(rec=0.0, kl=0.0, diff=0.0, dial=0.0, n=0)
+    t0 = time.time(); perm = np.random.permutation(tr_idx); agg = dict(rec=0.0, kl=0.0, diff=0.0, dial=0.0, pen=0.0, pen_real=0.0, n=0)
     for i in range(0, len(perm) - a.batch + 1, a.batch):
         b = perm[i:i + a.batch]; f = feats_of(b); B = len(b)
         if a.raw:
@@ -469,6 +487,9 @@ for epoch in range(start, a.epochs):
             if a.dial_loss:
                 if a.dial_steps:
                     b8 = np.sort(b)[:a.dial_batch]; c8 = conds_of(b8, 0.0, a.dial_noise); x8 = short_sample(c8, len(b8), a.dial_steps); dl = dial_loss_of(x8, b8, c8)
+                    if a.pen_loss:
+                        pl = pen_of(x8); loss = loss + a.pen_loss * pl; agg["pen"] += pl.item()
+                        with torch.no_grad(): agg["pen_real"] += pen_of(feats_of(b8)).item()
                     if dec:  # the real clips' statistics decode to their sentence; the generated clips' statistics decode to the sentence they were given
                         zg = (stats_of(x8) - torch.from_numpy(TMU).to(dev).float()) / torch.from_numpy(TSD).to(dev).float()
                         loss = loss + a.dec_loss * (dec_loss_of(TGT[b8], c8[6]) + dec_loss_of(zg, c8[6]))
@@ -496,7 +517,7 @@ for epoch in range(start, a.epochs):
         agg["rec"] += rec.item(); agg["kl"] += kl.item(); agg["diff"] += diff.item(); agg["n"] += 1; step += 1
         if step % 100 == 0: print(f"ep {epoch} step {step} rec {rec.item():.5f} kl {kl.item():.3f} diff {diff.item():.4f} {time.time() - t0:.0f}s", flush=True)
         if a.max_steps and step >= a.max_steps: print(f"{a.max_steps} steps in {time.time() - t0:.1f}s, {len(tr_idx) // a.batch} steps per epoch", flush=True); sys.exit()
-    ev = evaluate(); rec_ = {k: agg[k] / max(agg["n"], 1) for k in ("rec", "kl", "diff", "dial")}
+    ev = evaluate(); rec_ = {k: agg[k] / max(agg["n"], 1) for k in ("rec", "kl", "diff", "dial", "pen", "pen_real")}
     line = dict(epoch=epoch, time_s=round(time.time() - t0), train=rec_, test=ev); log.write(json.dumps(line) + "\n"); log.flush()
     print(json.dumps(line), flush=True)
     save(out / "last.pt", epoch)
