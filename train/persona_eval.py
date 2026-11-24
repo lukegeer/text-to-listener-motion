@@ -2,7 +2,7 @@
 their dials (no person token, they were never seen), measure the six dials on the generated motion, and correlate across
 people with the dials measured on their real motion. Then a sweep: 16 held-out chunks, one dial at -2, 0, +2 std, the
 others at the person's values; does the realized dial move with the commanded one? Writes a json.
-    python persona_eval.py <checkpoint> <persona|plain> <out.json>      # from hf/amuse-lpdm in the amuse env"""
+    python persona_eval.py <checkpoint> <persona|text|plain> <out.json>      # from hf/amuse-lpdm in the amuse env; text = --dial-text models (flags in AMUSE_EXTRA), the sweep rewrites the sentence"""
 import os, sys, json, numpy as np, torch
 from pathlib import Path
 from scipy.spatial.transform import Rotation as R
@@ -35,7 +35,10 @@ dr = {r["participant"]: r for r in csv.DictReader(open(Path(a.ft) / "dials.csv")
 MEAN = np.array([np.mean([float(r[n]) for r in dr.values()]) for n in NAMES]); STD = np.array([np.std([float(r[n]) for r in dr.values()]) for n in NAMES])
 def gen(idx, dial_override=None):
     c = conds_of(idx, 0.0)
-    if dial_override is not None: c[4] = torch.as_tensor(dial_override, dtype=torch.float32, device=dev).expand(len(idx), -1).clone()
+    if dial_override is not None:
+        d = torch.as_tensor(dial_override, dtype=torch.float32, device=dev).expand(len(idx), -1).clone()
+        if a.dial_text: c[6] = embed([sentence_of(z) for z in d.cpu().numpy()])
+        else: c[4] = d
     return to_aa(sample(c, len(idx), a.guidance))
 # 1. commanded vs realized across held-out people
 by_p = {}
@@ -50,7 +53,7 @@ print(mode, "held-out people", len(people)); print("commanded vs realized correl
 print("realized mean / real mean:", {n: "%.2f/%.2f" % (made[:, k].mean(), real[:, k].mean()) for k, n in enumerate(NAMES)}, flush=True)
 res = dict(mode=mode, ckpt=ckpt, people=people, corr=corr, real=real.tolist(), made=made.tolist())
 # 2. dial sweep on 16 held-out chunks
-if mode == "persona":
+if mode != "plain":
     idx = te_idx[::max(1, len(te_idx) // 16)][:16]; base = conds_of(idx, 0.0)[4].cpu().numpy(); sweep = {}
     for k, n in enumerate(NAMES[:base.shape[1]]):  # per-clip dials have fewer slots
         vals = []

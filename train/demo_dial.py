@@ -27,7 +27,9 @@ def dump(d, name, arr):
 full = poses[pick].astype(np.float32); c = conds_of(pick, 0.0)
 for tag, lv in (("own", None), (f"{DIAL}_minus2", -2.0), (f"{DIAL}_plus2", 2.0)):
     cc = list(c)
-    if lv is not None: cc[4] = c[4].clone(); cc[4][:, K] = lv
+    if lv is not None:
+        cc[4] = c[4].clone(); cc[4][:, K] = lv
+        if a.dial_text: cc[6] = embed([sentence_of(z) for z in cc[4].cpu().numpy()])
     torch.manual_seed(0); g = to_aa(sample(cc, len(pick), a.guidance), full)
     dump(OUT / tag, "gt", full); dump(OUT / tag, "gen", g)
     print(tag, "nods real/gen per clip", [(nod_events(head_pitch(x))[0], nod_events(head_pitch(y))[0]) for x, y in zip(full, g)], flush=True)

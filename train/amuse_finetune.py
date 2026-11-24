@@ -60,10 +60,14 @@ ap.add_argument("--dial-steps", type=int, default=0, help="with --dial-loss: sco
 ap.add_argument("--dial-batch", type=int, default=8, help="with --dial-steps: clips per training step that get the short sample")
 ap.add_argument("--dial-nstats", type=int, default=0, help="with --dial-loss: how many of the statistics enter the loss (0 = all)")
 ap.add_argument("--dial-source", default="person", choices=["person", "clip"], help="person: the six per-person dials from dials.csv; clip: each clip's own per-part statistics (speed, rate, swing, jitter per part, z-scored across clips) are its dials and its dial-loss targets")
+ap.add_argument("--dial-text", action="store_true", help="with --dial-source clip: the clip's statistics are written as one plain sentence (five words per statistic, very low to very high), embedded with MiniLM (384-d) and fed on the text token in place of the dial token; the dial-loss targets stay the clip's statistics")
+ap.add_argument("--dec-loss", type=float, default=0, help="with --dial-text: weight of the decoder loss, a small MLP from the z-scored statistics back to the sentence embedding (cosine), fit on the real clips, and the generated clip's statistics must decode back to the sentence it was given; 0 = off")
 ap.add_argument("--dial-noise", type=float, default=0, help="with --dial-loss: std of Gaussian noise added to the z-scored dial inputs during training (the targets stay the person's own), so the dial vector cannot serve as a person id; 0 = off")
 ap.add_argument("--frames", type=int, default=300, help="frames per chunk (300 for the 10 s listener chunks, 120 for the 4 s behavior windows)")
 a = ap.parse_args()
 if a.arch == "wide": a.raw = True; a.norm = True
+if a.dial_text: a.text = True
+CK = 6 if a.dial_text else 4  # the condition slot the dial loss controls: the text token or the dial token
 torch.manual_seed(a.seed); np.random.seed(a.seed)
 PARTS = dict(all=list(range(55)), head=[12, 15], upper=[3, 6, 9, 13, 14, 16, 17, 18, 19, 20, 21] + list(range(25, 55)), lower=[0, 1, 2, 4, 5, 7, 8, 10, 11])
 JOINTS = PARTS[a.parts]; NF = 6 * len(JOINTS) + (3 if a.parts == "all" else 0)  # features per frame: 6D rotation per modeled joint, plus the root translation for the full body
@@ -175,7 +179,7 @@ rows = list(csv.DictReader(open(ft / "chunks.csv")))
 poses = np.load(ft / "chunks_poses.npy", mmap_mode="r")
 af = np.load(ft / "audio_feats.npz") if (ft / "audio_feats.npz").exists() else None  # the behavior windows have no partner audio
 FA = np.load(ft / "frame_audio.npy", mmap_mode="r") if a.frame_audio else None
-TX = np.load(ft / "text_feats.npy") if a.text else None
+TX = np.load(ft / "text_feats.npy") if a.text and not a.dial_text else None
 kinds = set(a.kinds.split(","))
 ok = af["has_audio"] if af is not None else np.ones(len(rows), bool)
 tr_idx = np.array([int(r["idx"]) for r in rows if r["split"] == "train" and r["kind"] in kinds and ok[int(r["idx"])]])
@@ -217,7 +221,7 @@ def conds_of(idx, drop, noise=0.0):
     c.append(torch.tensor([PERSON.get(rows[i]["participant"], 0) for i in idx], device=dev))
     c.append(CLIPZ[idx] if a.dial_source == "clip" else torch.from_numpy(np.stack([DIALS.get(rows[i]["participant"], np.zeros(6, np.float32)) for i in idx])).to(dev))
     c.append(torch.from_numpy(np.ascontiguousarray(FA[idx])).to(dev).float() if a.frame_audio else torch.zeros(len(idx), 1, 1, device=dev))
-    c.append(torch.from_numpy(TX[idx]).to(dev) if a.text else torch.zeros(len(idx), 1, device=dev))
+    c.append(TXZ[idx] if a.dial_text else torch.from_numpy(TX[idx]).to(dev) if a.text else torch.zeros(len(idx), 1, device=dev))
     c.append(torch.from_numpy(GATE[idx]).to(dev))
     c.append(coarse_of(feats_of(idx)) if a.coarse else torch.zeros(len(idx), 1, 1, device=dev))  # never dropped
     if a.no_audio: c[:3] = [torch.zeros_like(x) for x in c[:3]]
@@ -241,10 +245,31 @@ def stats_of(x):  # (B,T,NF) normalized features -> (B, 8*parts): per part the s
         V = torch.fft.rfft(e[:, 1:] - e[:, :-1], dim=1).abs().pow(2).sum(-1); jit = V[:, kv > 4].sum(1) / (V.sum(1) + 1e-9)
         out += [sp, rate[:, 0], swing[:, 0], rate[:, 1], swing[:, 1], rate[:, 2], swing[:, 2], jit]
     return torch.stack(out, 1)
+LEVELS = ("very low", "low", "average", "high", "very high")
+def sentence_of(z):  # z-scored statistics (one row) -> one plain sentence, five levels per statistic (cuts at -1.5, -0.5, 0.5, 1.5 std)
+    lv = lambda v: LEVELS[int(np.digitize(v, [-1.5, -0.5, 0.5, 1.5]))]; parts = []
+    for (name, _), zz in zip(STAT_PARTS, np.asarray(z).reshape(len(STAT_PARTS), 8)):
+        ax = ("nods", "side-to-side turns", "tilts") if name == "head" else ("forward-and-back rocking", "side-to-side swaying", "twisting")
+        parts.append(f"The {name} speed is {lv(zz[0])}. " + " ".join(f"The {name} {n} are {lv(zz[1 + 2 * k])} in number and {lv(zz[2 + 2 * k])} in size." for k, n in enumerate(ax)) + f" The {name} jitter is {lv(zz[7])}.")
+    return " ".join(parts)
+if a.dial_text:
+    from transformers import AutoModel, AutoTokenizer
+    MLM = "sentence-transformers/all-MiniLM-L6-v2"; mlm_tok, mlm = AutoTokenizer.from_pretrained(MLM), AutoModel.from_pretrained(MLM).eval().to(dev)
+    for p_ in mlm.parameters(): p_.requires_grad = False
+    @torch.no_grad()
+    def embed(sents):  # list of sentences -> (N, 384) unit-length MiniLM mean-pooled embeddings, as amuse_text_feats.py makes them
+        out = []
+        for i in range(0, len(sents), 256):
+            b = mlm_tok(sents[i:i + 256], padding=True, truncation=True, max_length=128, return_tensors="pt").to(dev)
+            h = mlm(**b).last_hidden_state; m = b["attention_mask"][..., None].float(); out.append(F.normalize((h * m).sum(1) / m.sum(1), dim=-1))
+        return torch.cat(out)
+dec = nn.Sequential(nn.Linear(len(STAT_NAMES), 256), nn.SiLU(), nn.Linear(256, 384)).to(dev) if a.dec_loss else None  # statistics -> sentence embedding
+def dec_loss_of(z, e): return 1 - F.cosine_similarity(dec(z), e).mean()
+TXZ = torch.zeros((len(rows), 384), device=dev)  # per chunk: the embedding of its statistics sentence (--dial-text)
 TGT = torch.full((len(rows), len(STAT_NAMES)), float("nan"), device=dev)  # per chunk: the dial-loss target, z-scored; person = the person's mean over their listen chunks, clip = the chunk's own
 CLIPZ = torch.zeros((len(rows), ND), device=dev)
 if a.dial_loss or a.dial_source == "clip":
-    assert a.arch == "wide" and a.pred == "x0" and a.persona
+    assert a.arch == "wide" and a.pred == "x0" and (a.persona or a.dial_text)
     per = {}; st_all = torch.zeros((len(rows), len(STAT_NAMES)))
     with torch.no_grad():
         allidx = np.concatenate([tr_idx, te_idx])
@@ -255,13 +280,16 @@ if a.dial_loss or a.dial_source == "clip":
         S_ = st_all[allidx].numpy(); TMU, TSD = S_.mean(0), S_.std(0) + 1e-9
         CLIPZ[allidx] = ((st_all[allidx] - torch.from_numpy(TMU)) / torch.from_numpy(TSD)).to(dev); TGT[allidx] = CLIPZ[allidx]
         print("clip dials:", ", ".join("%s %.3f +- %.3f" % (n, TMU[i], TSD[i]) for i, n in enumerate(STAT_NAMES)), flush=True)
+        if a.dial_text:
+            sents = [sentence_of(z) for z in CLIPZ[allidx].cpu().numpy()]; TXZ[allidx] = embed(sents)
+            print(f"text dials: {len(set(sents))} distinct sentences over {len(sents)} chunks, e.g. {sents[0]!r}", flush=True)
     else:
         per = {p: np.mean(v, 0) for p, v in per.items()}; P_ = np.stack(list(per.values())); TMU, TSD = P_.mean(0), P_.std(0)
         for i, r in enumerate(rows):
             if r["participant"] in per: TGT[i] = torch.from_numpy((per[r["participant"]] - TMU) / TSD).to(dev).float()
         print("dial loss targets: %d people, " % len(per) + ", ".join("%s %.3f +- %.3f" % (n, TMU[i], TSD[i]) for i, n in enumerate(STAT_NAMES)), flush=True)
 def dial_loss_of(x0, b, c):  # z-scored stat error of the clean prediction, on clips whose dials were given (not dropped) and whose person has targets
-    tgt = TGT[np.sort(b)]; ok = (c[4].abs().sum(1) > 0) & ~torch.isnan(tgt).any(1)
+    tgt = TGT[np.sort(b)]; ok = (c[CK].abs().sum(1) > 0) & ~torch.isnan(tgt).any(1)
     if ok.sum() == 0: return x0.sum() * 0
     z = (stats_of(x0[ok]) - torch.from_numpy(TMU).to(dev).float()) / torch.from_numpy(TSD).to(dev).float()
     return ((z - tgt[ok])[:, :a.dial_nstats or None] ** 2).mean()
@@ -312,8 +340,8 @@ def evaluate(n=256):
             noise = torch.randn_like(f); t = torch.randint(0, nsc["num_train_timesteps"], (B,), device=dev); c = conds_of(b, 0.0)
             pred = den(sample=train_sched.add_noise(f, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B, **kw(c))[0]
             m["diff"] += F.mse_loss(pred, target_of(f, noise)).item() * B
-            if a.persona:  # the same loss with every clip given another clip's dials: equal to diff means the dials are ignored
-                c2 = list(c); c2[4] = c[4].roll(1, 0)
+            if a.persona or a.dial_text:  # the same loss with every clip given another clip's dials (or sentence): equal to diff means they are ignored
+                c2 = list(c); c2[CK] = c[CK].roll(1, 0)
                 pred2 = den(sample=train_sched.add_noise(f, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B, **kw(c2))[0]
                 m["diff_shuf"] += F.mse_loss(pred2, target_of(f, noise)).item() * B
                 if a.dial_loss: m["dial"] += dial_loss_of(pred, b, c).item() * B; m["dial_shuf"] += dial_loss_of(pred2, b, c).item() * B
@@ -333,7 +361,7 @@ def evaluate(n=256):
     return dict(rec=m["rec"] / len(idx), diff=m["diff"] / len(idx), diff_shuf=m["diff_shuf"] / len(idx), dial=m["dial"] / len(idx), dial_shuf=m["dial_shuf"] / len(idx), joint_err=float(np.mean(m["joint_err"])), head_corr=float(np.nanmean(m["head_corr"])), head_ratio=float(np.mean(m["head_ratio"])))
 
 def save(path, epoch):
-    torch.save(dict(vae=vae.state_dict(), denoiser=(ema if a.ema else den).state_dict(), latent_tokens=S, raw=a.raw, epoch=epoch, args=vars(a), mu=MU.cpu(), sd=SD.cpu(), person=PERSON), path)
+    torch.save(dict(vae=vae.state_dict(), denoiser=(ema if a.ema else den).state_dict(), dec=dec.state_dict() if dec else None, latent_tokens=S, raw=a.raw, epoch=epoch, args=vars(a), mu=MU.cpu(), sd=SD.cpu(), person=PERSON), path)
 
 # ---- demo ----
 if a.demo:
@@ -352,7 +380,7 @@ if a.demo:
     sys.exit()
 
 # ---- train ----
-opt = torch.optim.AdamW(list(den.parameters()) if a.raw else list(vae.parameters()) + list(den.parameters()), lr=a.lr)
+opt = torch.optim.AdamW((list(den.parameters()) if a.raw else list(vae.parameters()) + list(den.parameters())) + (list(dec.parameters()) if dec else []), lr=a.lr)
 start = 0
 if a.resume:
     ck = torch.load(a.resume); vae.load_state_dict(ck["vae"]); start = ck["epoch"] + 1
@@ -385,7 +413,10 @@ for epoch in range(start, a.epochs):
             loss = diff
             if a.dial_loss:
                 if a.dial_steps:
-                    b8 = np.sort(b)[:a.dial_batch]; c8 = conds_of(b8, 0.0, a.dial_noise); dl = dial_loss_of(short_sample(c8, len(b8), a.dial_steps), b8, c8)
+                    b8 = np.sort(b)[:a.dial_batch]; c8 = conds_of(b8, 0.0, a.dial_noise); x8 = short_sample(c8, len(b8), a.dial_steps); dl = dial_loss_of(x8, b8, c8)
+                    if dec:  # the real clips' statistics decode to their sentence; the generated clips' statistics decode to the sentence they were given
+                        zg = (stats_of(x8) - torch.from_numpy(TMU).to(dev).float()) / torch.from_numpy(TSD).to(dev).float()
+                        loss = loss + a.dec_loss * (dec_loss_of(TGT[b8], c8[6]) + dec_loss_of(zg, c8[6]))
                 else: dl = dial_loss_of(pred, b, c)
                 loss = loss + a.dial_loss * dl; agg["dial"] += dl.item()
             opt.zero_grad(set_to_none=True); loss.backward(); opt.step()
