@@ -10,7 +10,7 @@ Runs on the GPU machine inside the amuse conda env from hf/amuse-lpdm:
     python amuse_finetune.py --audio-root <amuse-audio> --ft <dir with chunks.csv, chunks_poses.npy, audio_feats.npz> --out <run dir>
     python amuse_finetune.py ... --demo <checkpoint.pt> --guidance 2.5     # generate for test chunks, write npz for render_npz.py
 """
-import argparse, copy, csv, json, sys, time
+import argparse, copy, csv, json, os, sys, time
 from pathlib import Path
 import numpy as np, torch, torch.nn as nn, torch.nn.functional as F
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -61,6 +61,8 @@ ap.add_argument("--dial-batch", type=int, default=8, help="with --dial-steps: cl
 ap.add_argument("--dial-nstats", type=int, default=0, help="with --dial-loss: how many of the statistics enter the loss (0 = all)")
 ap.add_argument("--dial-source", default="person", choices=["person", "clip"], help="person: the six per-person dials from dials.csv; clip: each clip's own per-part statistics (speed, rate, swing, jitter per part, z-scored across clips) are its dials and its dial-loss targets")
 ap.add_argument("--trait-stats", action="store_true", help="with --dial-source clip: two trait-shaped statistics join the dials and the dial loss, the share of still frames (body speed under 0.1 deg per frame, when the model covers the body) and the regularity of the head's nod rhythm (peakiness of the 1-4 Hz pitch spectrum)")
+ap.add_argument("--pose-stats", action="store_true", help="full body with --dial-source clip: six posture and contact dials from the joint positions (forward kinematics from the SMPL-X rest joints, root orientation off): hands together share, openness (elbow spread over shoulder width), hand height over the chest, lean (deg forward), head pitch (deg, looking down positive), gesture reach (m)")
+ap.add_argument("--smplx", default=os.path.expanduser("~/smplx/SMPLX_NEUTRAL.npz"))
 ap.add_argument("--emotion", action="store_true", help="with --dial-source clip: two more dials, the clip's mean face-model valence and arousal (movement/emotion_*.npy over the frames where the face tracker is valid, at least half the clip, else unknown = 0), z-scored across clips; input only unless --emo-loss")
 ap.add_argument("--emo-loss", type=float, default=0, help="with --emotion: weight of the emotion term of the dial loss, the generated clip's motion statistics read through a ridge fit (real clips: z-scored statistics -> valence, arousal) against the clip's own valence and arousal; 0 = the emotion dials are inputs only")
 ap.add_argument("--dial-text", action="store_true", help="with --dial-source clip: the clip's statistics are written as one plain sentence (five words per statistic, very low to very high), embedded with MiniLM (384-d) and fed on the text token in place of the dial token; the dial-loss targets stay the clip's statistics")
@@ -79,11 +81,16 @@ STAT_PARTS = [(n, [JOINTS.index(j) for j in js]) for n, js in PART_JOINTS.items(
 STAT_NAMES = [f"{n}_{k}" for n, _ in STAT_PARTS for k in ("speed", "rate_pitch", "swing_pitch", "rate_yaw", "swing_yaw", "rate_roll", "swing_roll", "jitter")]
 BODY_J = [JOINTS.index(j) for j in range(1, 22) if j in JOINTS]  # the listen_score body joints that this model covers
 STAT_NAMES += ((["still"] if len(BODY_J) > 2 else []) + (["head_regular"] if 15 in JOINTS else [])) if a.trait_stats else []  # trait-shaped: share of still frames (body speed under 0.1 deg per frame), regularity of the head's 1-4 Hz pitch rhythm
+POSE_NAMES = ["hands_together", "openness", "hand_height", "lean", "head_pitch", "reach"]
+if a.pose_stats: assert all(j in JOINTS for j in range(22)); STAT_NAMES += POSE_NAMES
 NS = len(STAT_NAMES)  # motion statistics, the ones stats_of measures
 DIAL_NAMES = STAT_NAMES + (["valence", "arousal"] if a.emotion else [])
 ND = len(DIAL_NAMES) if a.dial_source == "clip" else 6  # dial vector width
 def slot(j): return JOINTS.index(j) * 6 if j in JOINTS else None
 dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+if a.pose_stats:  # SMPL-X body rest joints and parents for forward kinematics inside the statistics
+    _m = np.load(a.smplx, allow_pickle=True); _J = (_m["J_regressor"] @ _m["v_template"])[:22]; FK_PAR = _m["kintree_table"][0, :22].astype(int)
+    _J[1:] -= _J[FK_PAR[1:]]; FK_OFF = torch.tensor(_J, device=dev).float()
 out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
 
 # ---- pretrained AMUSE ----
@@ -256,6 +263,16 @@ def stats_of(x):  # (B,T,NF) normalized features -> (B, 8*parts): per part the s
     if a.trait_stats and 15 in JOINTS:  # peakiness of the head pitch spectrum in the nod band: evenly spaced nods give one sharp line, bursts a flat band
         hp = eul[:, :, [JOINTS.index(12), JOINTS.index(15)], 0].sum(2); mag = torch.fft.rfft(hp, dim=1).abs()[:, (k >= 1) & (k <= 4)]
         out.append(mag.max(1).values / (mag.mean(1) + 1e-9))
+    if a.pose_stats:  # posture and contact from joint positions, the body in its own frame
+        R = torch.cat([torch.eye(3, device=x.device).expand(B, T, 1, 3, 3), m[:, :, 1:22]], 2); G = [R[:, :, 0]]; P = [torch.zeros(B, T, 3, device=x.device)]
+        for j in range(1, 22): G.append(G[FK_PAR[j]] @ R[:, :, j]); P.append(P[FK_PAR[j]] + G[FK_PAR[j]] @ FK_OFF[j])
+        P = torch.stack(P, 2); d = lambda i, j: (P[:, :, i] - P[:, :, j]).norm(dim=-1)
+        out.append(torch.sigmoid((0.15 - d(20, 21)) / 0.02).mean(1))  # share of frames with the wrists within 15 cm
+        out.append((d(18, 19) / d(16, 17)).mean(1))  # elbow spread over shoulder width
+        out.append(((P[:, :, 20, 1] + P[:, :, 21, 1]) / 2 - P[:, :, 9, 1]).mean(1))  # wrist height over the chest joint, m
+        v = P[:, :, 12] - P[:, :, 0]; out.append(torch.rad2deg(torch.atan2(v[..., 2], v[..., 1])).mean(1))  # pelvis-to-neck lean, deg forward
+        f = G[15][..., :, 2]; out.append(torch.rad2deg(torch.atan2(-f[..., 1], f[..., 2])).mean(1))  # the head's forward axis in the body frame, deg looking down
+        out.append(sum((P[:, :, w] - P[:, :, w].mean(1, keepdim=True)).norm(dim=-1).mean(1) for w in (20, 21)) / 2)  # mean wrist distance from its clip mean, m
     return torch.stack(out, 1)
 LEVELS = ("very low", "low", "average", "high", "very high")
 def sentence_of(z):  # z-scored statistics (one row) -> one plain sentence, five levels per statistic (cuts at -1.5, -0.5, 0.5, 1.5 std)

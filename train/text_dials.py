@@ -26,6 +26,12 @@ def phrasings(name):
     if name == "head_regular": return [("The nodding rhythm is {}.", L5("very irregular", "irregular", "mixed", "regular", "very regular")), ("Nods come {}.", L5("in scattered bursts", "in bursts", "sometimes evenly", "evenly", "like a metronome"))]
     if name == "valence": return [("Seems {}.", L5("very gloomy", "a bit down", "neutral in mood", "cheerful", "very cheerful")), ("The mood is {}.", L5("very negative", "negative", "neutral", "positive", "very positive")), ("A {} listener.", L5("sad", "glum", "even-tempered", "warm", "delighted"))]
     if name == "arousal": return [("Seems {}.", L5("very calm", "calm", "even", "energetic", "very energetic")), ("The energy is {}.", L5("very low", "low", "average", "high", "very high")), ("A {} listener.", L5("sleepy", "relaxed", "steady", "animated", "worked up"))]
+    if name == "hands_together": return [("The hands are {}.", L5("far apart", "apart", "sometimes together", "mostly together", "clasped together the whole time")), ("Hands {}.", L5("spread wide", "kept apart", "sometimes touching", "usually clasped", "always clasped"))]
+    if name == "openness": return [("The posture is {}.", L5("very closed, elbows tucked in", "closed", "neutral", "open", "very open, elbows wide")), ("A {} stance.", L5("very closed", "closed", "neutral", "open", "wide open"))]
+    if name == "hand_height": return [("The hands rest {}.", L5("low in the lap", "in the lap", "at the waist", "at the chest", "up high")), ("Hands held {}.", L5("very low", "low", "mid", "high", "very high"))]
+    if name == "lean": return [("Leans {}.", L5("far back", "back", "upright", "forward", "far forward")), ("The upper body is {}.", L5("tilted well back", "tilted back", "upright", "tilted forward", "tilted well forward"))]
+    if name == "head_pitch": return [("Looks {}.", L5("up at the ceiling", "up", "straight ahead", "down", "down at the floor")), ("The head is {}.", L5("tipped back", "raised", "level", "lowered", "bowed low"))]
+    if name == "reach": return [("The gestures are {}.", L5("absent", "tiny", "modest", "expressive", "big and reaching")), ("The arms reach {}.", L5("nowhere", "barely", "a little", "far", "very far"))]
     part, stat = name.split("_", 1); pw = PARTW[part]
     if stat == "speed": return [(f"The {pw} moves {{}}.", L5("very slowly", "slowly", "at a normal pace", "quickly", "very quickly")), (f"{pw.capitalize()} movement is {{}}.", L5("very low", "low", "average", "high", "very high")), (f"A {{}} {pw}.", L5("very still", "quiet", "ordinary", "lively", "very lively"))]
     if stat == "jitter": return [(f"The {pw} motion is {{}}.", L5("very smooth", "smooth", "ordinary", "jittery", "very jittery")), (f"{pw.capitalize()} movements are {{}}.", L5("very fluid", "fluid", "normal", "twitchy", "very twitchy"))]
@@ -67,7 +73,7 @@ for ep in range(EPOCHS):
     print(f"epoch {ep} train mse {tot / n:.3f} held-out R^2 per dial: " + ", ".join("%s %.2f" % (n_, v) for n_, v in zip(DIAL_NAMES, r2)), flush=True)
 torch.save(dict(enc=enc.state_dict(), dials=DIAL_NAMES), OUT / "text_dials.pt")
 with torch.no_grad():
-    rounded = np.clip(np.round(P / 1.0) * 1.0, -2, 2); quant = 1 - ((np.array([[-2, -1, 0, 1, 2][level(v)] for v in row] for row in T_) - T_) ** 2).mean(0) / T_.var(0)
+    rounded = np.clip(np.round(P / 1.0) * 1.0, -2, 2); quant = 1 - ((np.array([[[-2, -1, 0, 1, 2][level(v)] for v in row] for row in T_]) - T_) ** 2).mean(0) / T_.var(0)
 print("ceiling from the five levels alone, R^2 per dial: " + ", ".join("%s %.2f" % (n_, v) for n_, v in zip(DIAL_NAMES, quant)), flush=True)
 
 # ---- text-commanded vs realized across held-out people ----
@@ -92,11 +98,11 @@ with torch.no_grad():
     print("text persona: encoder's dials vs realized z:", c_pr, "nearest-trait identification %.2f (chance %.2f)" % (near, 1 / len(people)), flush=True)
     res.update(trait_corr=c_tr, pred_corr=c_pr, ident=float(near), texts=texts)
     # hand-written personas on the standard 16 held-out clips, realized head speed, nods and stillness; saved for rendering
-    PERSONAS = ["A calm listener who sits very still, nods small and rarely, and seems a bit down.",
-                "A very cheerful, energetic listener who nods constantly with large nods and moves the hands a lot.",
+    PERSONAS = ["A calm listener who sits very still with the hands clasped in the lap, looking down, and seems a bit down.",
+                "A very cheerful, enthusiastic listener who nods a lot and makes big expressive gestures with the hands.",
                 "Barely reacts. Almost no head movement, very still, neutral in mood.",
-                "Nods often and evenly, like a metronome, with the rest of the body quiet.",
-                "Restless and fidgety, the upper body sways and the hands keep moving, but few nods."]
+                "An open, relaxed listener leaning back with the elbows wide and the hands apart, looking straight ahead.",
+                "Restless and fidgety, the upper body sways, the hands keep moving and never settle, few nods."]
     idx = te_idx[::max(1, len(te_idx) // 16)][:16]; full = poses[np.sort(idx)].astype(np.float32); res["personas"] = []
     def dump(d, name, arr):
         d.mkdir(parents=True, exist_ok=True)
