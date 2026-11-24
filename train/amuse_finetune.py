@@ -60,6 +60,8 @@ ap.add_argument("--dial-steps", type=int, default=0, help="with --dial-loss: sco
 ap.add_argument("--dial-batch", type=int, default=8, help="with --dial-steps: clips per training step that get the short sample")
 ap.add_argument("--dial-nstats", type=int, default=0, help="with --dial-loss: how many of the statistics enter the loss (0 = all)")
 ap.add_argument("--dial-source", default="person", choices=["person", "clip"], help="person: the six per-person dials from dials.csv; clip: each clip's own per-part statistics (speed, rate, swing, jitter per part, z-scored across clips) are its dials and its dial-loss targets")
+ap.add_argument("--emotion", action="store_true", help="with --dial-source clip: two more dials, the clip's mean face-model valence and arousal (movement/emotion_*.npy over the frames where the face tracker is valid, at least half the clip, else unknown = 0), z-scored across clips; input only unless --emo-loss")
+ap.add_argument("--emo-loss", type=float, default=0, help="with --emotion: weight of the emotion term of the dial loss, the generated clip's motion statistics read through a ridge fit (real clips: z-scored statistics -> valence, arousal) against the clip's own valence and arousal; 0 = the emotion dials are inputs only")
 ap.add_argument("--dial-text", action="store_true", help="with --dial-source clip: the clip's statistics are written as one plain sentence (five words per statistic, very low to very high), embedded with MiniLM (384-d) and fed on the text token in place of the dial token; the dial-loss targets stay the clip's statistics")
 ap.add_argument("--dec-loss", type=float, default=0, help="with --dial-text: weight of the decoder loss, a small MLP from the z-scored statistics back to the sentence embedding (cosine), fit on the real clips, and the generated clip's statistics must decode back to the sentence it was given; 0 = off")
 ap.add_argument("--dial-noise", type=float, default=0, help="with --dial-loss: std of Gaussian noise added to the z-scored dial inputs during training (the targets stay the person's own), so the dial vector cannot serve as a person id; 0 = off")
@@ -74,7 +76,9 @@ JOINTS = PARTS[a.parts]; NF = 6 * len(JOINTS) + (3 if a.parts == "all" else 0)  
 PART_JOINTS = {"head": [12, 15], "spine": [3, 6, 9], "arms": [16, 17, 18, 19], "hands": [20, 21]}
 STAT_PARTS = [(n, [JOINTS.index(j) for j in js]) for n, js in PART_JOINTS.items() if all(j in JOINTS for j in js)]
 STAT_NAMES = [f"{n}_{k}" for n, _ in STAT_PARTS for k in ("speed", "rate_pitch", "swing_pitch", "rate_yaw", "swing_yaw", "rate_roll", "swing_roll", "jitter")]
-ND = len(STAT_NAMES) if a.dial_source == "clip" else 6  # dial vector width
+NS = len(STAT_NAMES)  # motion statistics, the ones stats_of measures
+DIAL_NAMES = STAT_NAMES + (["valence", "arousal"] if a.emotion else [])
+ND = len(DIAL_NAMES) if a.dial_source == "clip" else 6  # dial vector width
 def slot(j): return JOINTS.index(j) * 6 if j in JOINTS else None
 dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
@@ -248,7 +252,7 @@ def stats_of(x):  # (B,T,NF) normalized features -> (B, 8*parts): per part the s
 LEVELS = ("very low", "low", "average", "high", "very high")
 def sentence_of(z):  # z-scored statistics (one row) -> one plain sentence, five levels per statistic (cuts at -1.5, -0.5, 0.5, 1.5 std)
     lv = lambda v: LEVELS[int(np.digitize(v, [-1.5, -0.5, 0.5, 1.5]))]; parts = []
-    for (name, _), zz in zip(STAT_PARTS, np.asarray(z).reshape(len(STAT_PARTS), 8)):
+    for (name, _), zz in zip(STAT_PARTS, np.asarray(z)[:NS].reshape(len(STAT_PARTS), 8)):
         ax = ("nods", "side-to-side turns", "tilts") if name == "head" else ("forward-and-back rocking", "side-to-side swaying", "twisting")
         parts.append(f"The {name} speed is {lv(zz[0])}. " + " ".join(f"The {name} {n} are {lv(zz[1 + 2 * k])} in number and {lv(zz[2 + 2 * k])} in size." for k, n in enumerate(ax)) + f" The {name} jitter is {lv(zz[7])}.")
     return " ".join(parts)
@@ -266,8 +270,21 @@ if a.dial_text:
 dec = nn.Sequential(nn.Linear(len(STAT_NAMES), 256), nn.SiLU(), nn.Linear(256, 384)).to(dev) if a.dec_loss else None  # statistics -> sentence embedding
 def dec_loss_of(z, e): return 1 - F.cosine_similarity(dec(z), e).mean()
 TXZ = torch.zeros((len(rows), 384), device=dev)  # per chunk: the embedding of its statistics sentence (--dial-text)
-TGT = torch.full((len(rows), len(STAT_NAMES)), float("nan"), device=dev)  # per chunk: the dial-loss target, z-scored; person = the person's mean over their listen chunks, clip = the chunk's own
+TGT = torch.full((len(rows), len(DIAL_NAMES)), float("nan"), device=dev)  # per chunk: the dial-loss target, z-scored; person = the person's mean over their listen chunks, clip = the chunk's own
 CLIPZ = torch.zeros((len(rows), ND), device=dev)
+EMO = np.full((len(rows), 2), np.nan, np.float32)  # per chunk: mean face-model valence and arousal over the tracker-valid frames (--emotion)
+if a.emotion:
+    mv = ft / "movement"; cache = {}
+    for i, r in enumerate(rows):
+        fid = r["file_id"]
+        if fid not in cache:
+            cache[fid] = tuple(np.load(mv / k / f"{fid}.npy").ravel() for k in ("is_valid", "emotion_valence", "emotion_arousal")) if (mv / "is_valid" / f"{fid}.npy").exists() else None
+        if cache[fid] is None: continue
+        v, va, ar = cache[fid]; s0 = int(round(float(r["start_s"]) * 30)); ok_ = v[s0:s0 + T] > 0.5
+        if ok_.sum() >= T // 2: EMO[i] = [va[s0:s0 + T][ok_].mean(), ar[s0:s0 + T][ok_].mean()]
+    del cache
+    print(f"emotion: {np.isfinite(EMO[:, 0]).sum()} of {len(rows)} chunks have face-model valence and arousal", flush=True)
+EMU, ESD, EW, EB = np.zeros(2, np.float32), np.ones(2, np.float32), None, None
 if a.dial_loss or a.dial_source == "clip":
     assert a.arch == "wide" and a.pred == "x0" and (a.persona or a.dial_text)
     per = {}; st_all = torch.zeros((len(rows), len(STAT_NAMES)))
@@ -278,7 +295,16 @@ if a.dial_loss or a.dial_source == "clip":
             for j, v in zip(b, st.numpy()): per.setdefault(rows[j]["participant"], []).append(v)
     if a.dial_source == "clip":
         S_ = st_all[allidx].numpy(); TMU, TSD = S_.mean(0), S_.std(0) + 1e-9
-        CLIPZ[allidx] = ((st_all[allidx] - torch.from_numpy(TMU)) / torch.from_numpy(TSD)).to(dev); TGT[allidx] = CLIPZ[allidx]
+        Z_ = (S_ - TMU) / TSD
+        if a.emotion:
+            E_ = EMO[allidx]; has = np.isfinite(E_[:, 0]); EMU, ESD = E_[has].mean(0), E_[has].std(0) + 1e-9; EZ = (E_ - EMU) / ESD
+            TGT[allidx] = torch.from_numpy(np.concatenate([Z_, EZ], 1)).to(dev).float(); Z_ = np.concatenate([Z_, np.nan_to_num(EZ)], 1)  # unknown emotion: dial 0, no target
+            tr_has = has & np.isin(allidx, tr_idx); X_ = np.concatenate([Z_[tr_has, :NS], np.ones((tr_has.sum(), 1))], 1)
+            W_ = np.linalg.solve(X_.T @ X_ + 1.0 * np.eye(NS + 1), X_.T @ EZ[tr_has]); EW, EB = W_[:-1], W_[-1]  # ridge: motion statistics -> emotion z
+            te_has = has & np.isin(allidx, te_idx); pr = Z_[te_has, :NS] @ EW + EB; r2 = 1 - ((pr - EZ[te_has]) ** 2).mean(0) / EZ[te_has].var(0)
+            print("emotion dials: valence %.3f +- %.3f, arousal %.3f +- %.3f; ridge from the motion statistics, held-out R^2 valence %.3f arousal %.3f" % (EMU[0], ESD[0], EMU[1], ESD[1], r2[0], r2[1]), flush=True)
+        else: TGT[allidx] = torch.from_numpy(Z_).to(dev).float()
+        CLIPZ[allidx] = torch.from_numpy(Z_).to(dev).float()
         print("clip dials:", ", ".join("%s %.3f +- %.3f" % (n, TMU[i], TSD[i]) for i, n in enumerate(STAT_NAMES)), flush=True)
         if a.dial_text:
             sents = [sentence_of(z) for z in CLIPZ[allidx].cpu().numpy()]; TXZ[allidx] = embed(sents)
@@ -289,10 +315,14 @@ if a.dial_loss or a.dial_source == "clip":
             if r["participant"] in per: TGT[i] = torch.from_numpy((per[r["participant"]] - TMU) / TSD).to(dev).float()
         print("dial loss targets: %d people, " % len(per) + ", ".join("%s %.3f +- %.3f" % (n, TMU[i], TSD[i]) for i, n in enumerate(STAT_NAMES)), flush=True)
 def dial_loss_of(x0, b, c):  # z-scored stat error of the clean prediction, on clips whose dials were given (not dropped) and whose person has targets
-    tgt = TGT[np.sort(b)]; ok = (c[CK].abs().sum(1) > 0) & ~torch.isnan(tgt).any(1)
+    tgt = TGT[np.sort(b)]; ok = (c[CK].abs().sum(1) > 0) & ~torch.isnan(tgt[:, :NS]).any(1)
     if ok.sum() == 0: return x0.sum() * 0
     z = (stats_of(x0[ok]) - torch.from_numpy(TMU).to(dev).float()) / torch.from_numpy(TSD).to(dev).float()
-    return ((z - tgt[ok])[:, :a.dial_nstats or None] ** 2).mean()
+    loss = ((z - tgt[ok, :NS])[:, :a.dial_nstats or None] ** 2).mean()
+    if a.emo_loss:  # the generated motion read as emotion through the ridge, against the clip's own valence and arousal where known
+        te = tgt[ok, NS:]; has = ~torch.isnan(te).any(1)
+        if has.sum() > 0: loss = loss + a.emo_loss * ((z[has] @ torch.from_numpy(EW).to(dev).float() + torch.from_numpy(EB).to(dev).float() - te[has]) ** 2).mean()
+    return loss
 ID6 = torch.tensor([1.0, 0, 0, 0, 1, 0], device=dev)  # identity rotation in 6D
 def to_aa(f, fill=None):  # (B,300,NF) -> (B,300,55,3) axis-angle numpy; joints the model does not cover come from fill (B,300,55,3 axis-angle) or stay at identity
     f = f * SD + MU; B = f.shape[0]

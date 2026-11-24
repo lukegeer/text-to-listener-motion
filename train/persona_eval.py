@@ -33,13 +33,16 @@ def dials_of(aa):
 import csv
 dr = {r["participant"]: r for r in csv.DictReader(open(Path(a.ft) / "dials.csv"))}
 MEAN = np.array([np.mean([float(r[n]) for r in dr.values()]) for n in NAMES]); STD = np.array([np.std([float(r[n]) for r in dr.values()]) for n in NAMES])
+LASTZ = []  # the last generated feature tensor, for the per-clip statistics
 def gen(idx, dial_override=None):
     c = conds_of(idx, 0.0)
     if dial_override is not None:
         d = torch.as_tensor(dial_override, dtype=torch.float32, device=dev).expand(len(idx), -1).clone()
         if a.dial_text: c[6] = embed([sentence_of(z) for z in d.cpu().numpy()])
         else: c[4] = d
-    return to_aa(sample(c, len(idx), a.guidance))
+    z = sample(c, len(idx), a.guidance); LASTZ[:] = [z]
+    return to_aa(z)
+def zstats(z): return ((stats_of(z) - torch.from_numpy(TMU).to(dev).float()) / torch.from_numpy(TSD).to(dev).float()).cpu().numpy()  # (B, NS) z-scored motion statistics
 # 1. commanded vs realized across held-out people
 by_p = {}
 for i in te_idx: by_p.setdefault(rows[i]["participant"], []).append(i)
@@ -52,14 +55,31 @@ corr = {n: float(np.corrcoef(real[:, k], made[:, k])[0, 1]) for k, n in enumerat
 print(mode, "held-out people", len(people)); print("commanded vs realized correlation across people:", {k: round(v, 2) for k, v in corr.items()})
 print("realized mean / real mean:", {n: "%.2f/%.2f" % (made[:, k].mean(), real[:, k].mean()) for k, n in enumerate(NAMES)}, flush=True)
 res = dict(mode=mode, ckpt=ckpt, people=people, corr=corr, real=real.tolist(), made=made.tolist())
+if a.dial_source == "clip":  # the same across people for every clip dial: the person's mean commanded z against the mean realized z of their generated clips
+    cz, rz = [], []
+    for p in people:
+        idx = np.array(by_p[p][:8]); gen(idx); cz.append(CLIPZ[idx].cpu().numpy()[:, :NS].mean(0)); rz.append(zstats(LASTZ[0]).mean(0))
+    cz, rz = np.array(cz), np.array(rz); ccorr = {n: round(float(np.corrcoef(cz[:, k], rz[:, k])[0, 1]), 2) for k, n in enumerate(STAT_NAMES)}
+    print("clip dials, commanded vs realized z across people:", ccorr, flush=True); res["clip_corr"] = ccorr
 # 2. dial sweep on 16 held-out chunks
 if mode != "plain":
     idx = te_idx[::max(1, len(te_idx) // 16)][:16]; base = conds_of(idx, 0.0)[4].cpu().numpy(); sweep = {}
-    for k, n in enumerate(NAMES[:base.shape[1]]):  # per-clip dials have fewer slots
-        vals = []
-        for lv in (-2.0, 0.0, 2.0):
-            d = base.copy(); d[:, k] = lv
-            g = gen(idx, torch.from_numpy(d)); vals.append(float(np.mean([dials_of(x)[k] for x in g])))
-        sweep[n] = vals; print("sweep", n, "commanded -2/0/+2 std -> realized", ["%.3f" % v for v in vals], "(people mean %.3f, std %.3f)" % (MEAN[k], STD[k]), flush=True)
+    if a.dial_source == "clip":  # every clip dial: the same statistic realized (raw units), plus head speed and detector nods for the dials that are not motion statistics
+        for k, n in enumerate(DIAL_NAMES):
+            vals, hs, nd = [], [], []
+            for lv in (-2.0, 0.0, 2.0):
+                d = base.copy(); d[:, k] = lv
+                g = gen(idx, torch.from_numpy(d)); st = stats_of(LASTZ[0]).cpu().numpy()
+                vals.append(float(st[:, k].mean()) if k < NS else float("nan")); hs.append(float(st[:, 0].mean())); nd.append(float(np.mean([nods(x) for x in g])))
+            sweep[n] = dict(own=vals, head_speed=hs, nods=nd)
+            own = "realized %s %s (clips mean %.3f, std %.3f)" % (n, ["%.3f" % v for v in vals], TMU[k], TSD[k]) if k < NS else "(not a motion statistic)"
+            print("sweep", n, "commanded -2/0/+2 std ->", own, "| head_speed", ["%.3f" % v for v in hs], "nods", ["%.3f" % v for v in nd], flush=True)
+    else:
+        for k, n in enumerate(NAMES[:base.shape[1]]):
+            vals = []
+            for lv in (-2.0, 0.0, 2.0):
+                d = base.copy(); d[:, k] = lv
+                g = gen(idx, torch.from_numpy(d)); vals.append(float(np.mean([dials_of(x)[k] for x in g])))
+            sweep[n] = vals; print("sweep", n, "commanded -2/0/+2 std -> realized", ["%.3f" % v for v in vals], "(people mean %.3f, std %.3f)" % (MEAN[k], STD[k]), flush=True)
     res["sweep"] = sweep
 json.dump(res, open(out_json, "w"), indent=1); print("EVAL_DONE", flush=True)

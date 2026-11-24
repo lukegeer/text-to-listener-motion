@@ -7,7 +7,8 @@ from pathlib import Path
 OUT = Path(os.environ["AMUSE_OUT"]); N = int(os.environ.get("AMUSE_N", 8)); DIAL = os.environ.get("AMUSE_DIAL", "nod_rate")
 src = open(Path(__file__).resolve().parent / "listen_score.py").read().split("idx_all = ")[0]
 exec(compile(src, "listen_score_head", "exec"))
-NAMES = ["head_speed", "nod_rate", "body_speed", "arm_speed", "stillness", "spine_speed"]; K = NAMES.index(DIAL)
+NAMES = ["head_speed", "nod_rate", "body_speed", "arm_speed", "stillness", "spine_speed"]
+K = DIAL_NAMES.index({"nod_rate": "head_rate_pitch"}.get(DIAL, DIAL)) if a.dial_source == "clip" else NAMES.index(DIAL)
 ev = []
 for i in range(0, len(te_idx), 64):
     idx = te_idx[i:i + 64]
