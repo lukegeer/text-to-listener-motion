@@ -60,6 +60,7 @@ ap.add_argument("--dial-steps", type=int, default=0, help="with --dial-loss: sco
 ap.add_argument("--dial-batch", type=int, default=8, help="with --dial-steps: clips per training step that get the short sample")
 ap.add_argument("--dial-nstats", type=int, default=0, help="with --dial-loss: how many of the statistics enter the loss (0 = all)")
 ap.add_argument("--dial-source", default="person", choices=["person", "clip"], help="person: the six per-person dials from dials.csv; clip: each clip's own per-part statistics (speed, rate, swing, jitter per part, z-scored across clips) are its dials and its dial-loss targets")
+ap.add_argument("--trait-stats", action="store_true", help="with --dial-source clip: two trait-shaped statistics join the dials and the dial loss, the share of still frames (body speed under 0.1 deg per frame, when the model covers the body) and the regularity of the head's nod rhythm (peakiness of the 1-4 Hz pitch spectrum)")
 ap.add_argument("--emotion", action="store_true", help="with --dial-source clip: two more dials, the clip's mean face-model valence and arousal (movement/emotion_*.npy over the frames where the face tracker is valid, at least half the clip, else unknown = 0), z-scored across clips; input only unless --emo-loss")
 ap.add_argument("--emo-loss", type=float, default=0, help="with --emotion: weight of the emotion term of the dial loss, the generated clip's motion statistics read through a ridge fit (real clips: z-scored statistics -> valence, arousal) against the clip's own valence and arousal; 0 = the emotion dials are inputs only")
 ap.add_argument("--dial-text", action="store_true", help="with --dial-source clip: the clip's statistics are written as one plain sentence (five words per statistic, very low to very high), embedded with MiniLM (384-d) and fed on the text token in place of the dial token; the dial-loss targets stay the clip's statistics")
@@ -76,6 +77,8 @@ JOINTS = PARTS[a.parts]; NF = 6 * len(JOINTS) + (3 if a.parts == "all" else 0)  
 PART_JOINTS = {"head": [12, 15], "spine": [3, 6, 9], "arms": [16, 17, 18, 19], "hands": [20, 21]}
 STAT_PARTS = [(n, [JOINTS.index(j) for j in js]) for n, js in PART_JOINTS.items() if all(j in JOINTS for j in js)]
 STAT_NAMES = [f"{n}_{k}" for n, _ in STAT_PARTS for k in ("speed", "rate_pitch", "swing_pitch", "rate_yaw", "swing_yaw", "rate_roll", "swing_roll", "jitter")]
+BODY_J = [JOINTS.index(j) for j in range(1, 22) if j in JOINTS]  # the listen_score body joints that this model covers
+STAT_NAMES += ((["still"] if len(BODY_J) > 2 else []) + (["head_regular"] if 15 in JOINTS else [])) if a.trait_stats else []  # trait-shaped: share of still frames (body speed under 0.1 deg per frame), regularity of the head's 1-4 Hz pitch rhythm
 NS = len(STAT_NAMES)  # motion statistics, the ones stats_of measures
 DIAL_NAMES = STAT_NAMES + (["valence", "arousal"] if a.emotion else [])
 ND = len(DIAL_NAMES) if a.dial_source == "clip" else 6  # dial vector width
@@ -240,19 +243,24 @@ def stats_of(x):  # (B,T,NF) normalized features -> (B, 8*parts): per part the s
     f = x * SD + MU; B = f.shape[0]; m = p3d.rotation_6d_to_matrix(f[..., :6 * len(JOINTS)].reshape(B, T, len(JOINTS), 6))
     eul = torch.rad2deg(p3d.matrix_to_euler_angles(m, "XYZ"))  # (B,T,J,3)
     k = torch.arange(T // 2 + 1, device=dev) * 30 / T; kv = torch.arange((T - 1) // 2 + 1, device=dev) * 30 / (T - 1); out = []
+    gsp = lambda j: torch.rad2deg(2 * torch.asin(((m[:, 1:, j] - m[:, :-1, j]).flatten(-2).norm(dim=-1) / (2 * 2 ** 0.5)).clamp(max=1 - 1e-6)))  # (B,T-1) geodesic angle per frame of joint j, safe at 0
     for _, js in STAT_PARTS:
-        sp = sum(torch.rad2deg(2 * torch.asin(((m[:, 1:, j] - m[:, :-1, j]).flatten(-2).norm(dim=-1) / (2 * 2 ** 0.5)).clamp(max=1 - 1e-6))) for j in js).mean(1)  # geodesic angle per frame, safe at 0
+        sp = sum(gsp(j) for j in js).mean(1)
         e = eul[:, :, js].sum(2); E = torch.fft.rfft(e, dim=1)  # (B,T,3) the part's angles per axis
         band = torch.fft.irfft(E * ((k >= 1) & (k <= 4))[None, :, None], n=T, dim=1).abs()  # (B,T,3) rhythmic motion size per axis
         act = torch.sigmoid((band - 1.5) / 0.3); up = torch.sigmoid((band[:, 1:-1] - band[:, :-2]) / 0.2); dn = torch.sigmoid((band[:, 1:-1] - band[:, 2:]) / 0.2)
         rate = (act[:, 1:-1] * up * dn).sum(1); swing = torch.quantile(band, 0.99, dim=1)  # (B,3) each
         V = torch.fft.rfft(e[:, 1:] - e[:, :-1], dim=1).abs().pow(2).sum(-1); jit = V[:, kv > 4].sum(1) / (V.sum(1) + 1e-9)
         out += [sp, rate[:, 0], swing[:, 0], rate[:, 1], swing[:, 1], rate[:, 2], swing[:, 2], jit]
+    if a.trait_stats and len(BODY_J) > 2: out.append(torch.sigmoid((0.1 - torch.stack([gsp(j) for j in BODY_J], -1).mean(-1)) / 0.02).mean(1))  # soft share of frames with body speed under 0.1 deg per frame
+    if a.trait_stats and 15 in JOINTS:  # peakiness of the head pitch spectrum in the nod band: evenly spaced nods give one sharp line, bursts a flat band
+        hp = eul[:, :, [JOINTS.index(12), JOINTS.index(15)], 0].sum(2); mag = torch.fft.rfft(hp, dim=1).abs()[:, (k >= 1) & (k <= 4)]
+        out.append(mag.max(1).values / (mag.mean(1) + 1e-9))
     return torch.stack(out, 1)
 LEVELS = ("very low", "low", "average", "high", "very high")
 def sentence_of(z):  # z-scored statistics (one row) -> one plain sentence, five levels per statistic (cuts at -1.5, -0.5, 0.5, 1.5 std)
     lv = lambda v: LEVELS[int(np.digitize(v, [-1.5, -0.5, 0.5, 1.5]))]; parts = []
-    for (name, _), zz in zip(STAT_PARTS, np.asarray(z)[:NS].reshape(len(STAT_PARTS), 8)):
+    for (name, _), zz in zip(STAT_PARTS, np.asarray(z)[:8 * len(STAT_PARTS)].reshape(len(STAT_PARTS), 8)):
         ax = ("nods", "side-to-side turns", "tilts") if name == "head" else ("forward-and-back rocking", "side-to-side swaying", "twisting")
         parts.append(f"The {name} speed is {lv(zz[0])}. " + " ".join(f"The {name} {n} are {lv(zz[1 + 2 * k])} in number and {lv(zz[2 + 2 * k])} in size." for k, n in enumerate(ax)) + f" The {name} jitter is {lv(zz[7])}.")
     return " ".join(parts)

@@ -61,6 +61,18 @@ if a.dial_source == "clip":  # the same across people for every clip dial: the p
         idx = np.array(by_p[p][:8]); gen(idx); cz.append(CLIPZ[idx].cpu().numpy()[:, :NS].mean(0)); rz.append(zstats(LASTZ[0]).mean(0))
     cz, rz = np.array(cz), np.array(rz); ccorr = {n: round(float(np.corrcoef(cz[:, k], rz[:, k])[0, 1]), 2) for k, n in enumerate(STAT_NAMES)}
     print("clip dials, commanded vs realized z across people:", ccorr, flush=True); res["clip_corr"] = ccorr
+    # trait and residual: the person's mean dials over all their held-out chunks is the trait; generate their 8 clips at the trait alone (residual 0)
+    # and at the trait plus a residual borrowed from a random real clip of another person; does the realized mean still track the trait?
+    rng = np.random.default_rng(0); allz = CLIPZ[te_idx].cpu().numpy(); traits = {p: CLIPZ[np.array(by_p[p])].cpu().numpy().mean(0) for p in people}
+    pool = allz - np.array([traits.get(rows[i]["participant"], allz.mean(0)) for i in te_idx])  # real residuals
+    for tag, resid in (("trait_only", False), ("trait_plus_residual", True)):
+        tz, rz = [], []
+        for p in people:
+            idx = np.array(by_p[p][:8]); d = np.tile(traits[p], (len(idx), 1)) + (pool[rng.integers(0, len(pool), len(idx))] if resid else 0)
+            gen(idx, torch.from_numpy(d.astype(np.float32))); tz.append(traits[p][:NS]); rz.append(zstats(LASTZ[0]).mean(0))
+        tz, rz = np.array(tz), np.array(rz); tc = {n: round(float(np.corrcoef(tz[:, k], rz[:, k])[0, 1]), 2) for k, n in enumerate(STAT_NAMES)}
+        near = (np.linalg.norm(rz[:, None] - tz[None], axis=-1).argmin(1) == np.arange(len(people))).mean()  # nearest trait among the held-out people
+        print(tag, "commanded trait vs realized z across people:", tc, "nearest-trait identification %.2f (chance %.2f)" % (near, 1 / len(people)), flush=True); res[tag] = dict(corr=tc, ident=float(near))
 # 2. dial sweep on 16 held-out chunks
 if mode != "plain":
     idx = te_idx[::max(1, len(te_idx) // 16)][:16]; base = conds_of(idx, 0.0)[4].cpu().numpy(); sweep = {}
