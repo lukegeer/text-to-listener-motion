@@ -12,6 +12,7 @@ OUT = Path(os.environ["AMUSE_OUT"]); OUT.mkdir(parents=True, exist_ok=True)
 src = open(Path(__file__).resolve().parent / "listen_score.py").read().split("idx_all = ")[0]
 exec(compile(src, "listen_score_head", "exec"))
 assert a.dial_source == "clip"
+torch.set_grad_enabled(True)  # the scoring head turns gradients off; the encoder below trains
 from transformers import AutoModel, AutoTokenizer
 rng = np.random.default_rng(0); torch.manual_seed(0)
 
