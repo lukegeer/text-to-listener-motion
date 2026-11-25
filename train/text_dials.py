@@ -14,7 +14,7 @@ exec(compile(src, "listen_score_head", "exec"))
 assert a.dial_source == "clip"
 torch.set_grad_enabled(True)  # the scoring head turns gradients off; the encoder below trains
 from transformers import AutoModel, AutoTokenizer
-rng = np.random.default_rng(0); torch.manual_seed(0)
+SEED = int(os.environ.get("AMUSE_SEED", 0)); rng = np.random.default_rng(SEED); torch.manual_seed(SEED)
 
 # ---- phrasings: dial name -> list of (template, five level words from very low to very high) ----
 PARTW = dict(head="head", spine="upper body", arms="arms", hands="hands")
