@@ -16,30 +16,30 @@ torch.set_grad_enabled(True)  # the scoring head turns gradients off; the encode
 from transformers import AutoModel, AutoTokenizer
 SEED = int(os.environ.get("AMUSE_SEED", 0)); rng = np.random.default_rng(SEED); torch.manual_seed(SEED)
 
-# ---- phrasings: dial name -> list of (template, five level words from very low to very high) ----
+# ---- phrasings: dial name -> list of (template, seven level words from very low to very high) ----
 PARTW = dict(head="head", spine="upper body", arms="arms", hands="hands")
 AX = dict(head=dict(pitch="nods", yaw="head shakes", roll="head tilts"), spine=dict(pitch="forward and back rocking", yaw="side to side swaying", roll="twisting"),
           arms=dict(pitch="arm swings", yaw="arm sweeps", roll="arm rolls"), hands=dict(pitch="hand flicks", yaw="hand waves", roll="wrist turns"))
 L5 = lambda *w: list(w)
 def phrasings(name):
-    if name == "still": return [("Sits {}.", L5("very restlessly", "restlessly", "normally", "still", "very still")), ("The body is {} between movements.", L5("never at rest", "rarely at rest", "sometimes at rest", "mostly at rest", "almost always at rest")), ("A {} listener.", L5("fidgety", "restless", "normal", "calm", "motionless"))]
-    if name == "head_regular": return [("The nodding rhythm is {}.", L5("very irregular", "irregular", "mixed", "regular", "very regular")), ("Nods come {}.", L5("in scattered bursts", "in bursts", "sometimes evenly", "evenly", "like a metronome"))]
-    if name == "valence": return [("Seems {}.", L5("very gloomy", "a bit down", "neutral in mood", "cheerful", "very cheerful")), ("The mood is {}.", L5("very negative", "negative", "neutral", "positive", "very positive")), ("A {} listener.", L5("sad", "glum", "even-tempered", "warm", "delighted"))]
-    if name == "arousal": return [("Seems {}.", L5("very calm", "calm", "even", "energetic", "very energetic")), ("The energy is {}.", L5("very low", "low", "average", "high", "very high")), ("A {} listener.", L5("sleepy", "relaxed", "steady", "animated", "worked up"))]
-    if name == "hands_together": return [("The hands are {}.", L5("far apart", "apart", "sometimes together", "mostly together", "clasped together the whole time")), ("Hands {}.", L5("spread wide", "kept apart", "sometimes touching", "usually clasped", "always clasped"))]
-    if name == "openness": return [("The posture is {}.", L5("very closed, elbows tucked in", "closed", "neutral", "open", "very open, elbows wide")), ("A {} stance.", L5("very closed", "closed", "neutral", "open", "wide open"))]
-    if name == "hand_height": return [("The hands rest {}.", L5("low in the lap", "in the lap", "at the waist", "at the chest", "up high")), ("Hands held {}.", L5("very low", "low", "mid", "high", "very high"))]
-    if name == "lean": return [("Leans {}.", L5("far back", "back", "upright", "forward", "far forward")), ("The upper body is {}.", L5("tilted well back", "tilted back", "upright", "tilted forward", "tilted well forward"))]
-    if name == "head_pitch": return [("Looks {}.", L5("up at the ceiling", "up", "straight ahead", "down", "down at the floor")), ("The head is {}.", L5("tipped back", "raised", "level", "lowered", "bowed low"))]
-    if name == "reach": return [("The gestures are {}.", L5("absent", "tiny", "modest", "expressive", "big and reaching")), ("The arms reach {}.", L5("nowhere", "barely", "a little", "far", "very far"))]
+    if name == "still": return [("Sits {}.", L5("very restlessly", "restlessly", "a little restlessly", "normally", "fairly still", "still", "very still")), ("The body is {} between movements.", L5("never at rest", "rarely at rest", "not often at rest", "sometimes at rest", "often at rest", "mostly at rest", "almost always at rest")), ("A {} listener.", L5("fidgety", "restless", "slightly restless", "normal", "fairly calm", "calm", "motionless"))]
+    if name == "head_regular": return [("The nodding rhythm is {}.", L5("very irregular", "irregular", "somewhat irregular", "mixed", "somewhat regular", "regular", "very regular")), ("Nods come {}.", L5("in scattered bursts", "in bursts", "mostly in bursts", "sometimes evenly", "mostly evenly", "evenly", "like a metronome"))]
+    if name == "valence": return [("Seems {}.", L5("very gloomy", "a bit down", "slightly subdued", "neutral in mood", "slightly upbeat", "cheerful", "very cheerful")), ("The mood is {}.", L5("very negative", "negative", "slightly negative", "neutral", "slightly positive", "positive", "very positive")), ("A {} listener.", L5("sad", "glum", "slightly glum", "even-tempered", "pleasant", "warm", "delighted"))]
+    if name == "arousal": return [("Seems {}.", L5("very calm", "calm", "fairly calm", "even", "fairly energetic", "energetic", "very energetic")), ("The energy is {}.", L5("very low", "low", "a bit low", "average", "a bit high", "high", "very high")), ("A {} listener.", L5("sleepy", "relaxed", "laid-back", "steady", "alert", "animated", "worked up"))]
+    if name == "hands_together": return [("The hands are {}.", L5("far apart", "apart", "mostly apart", "sometimes together", "often together", "mostly together", "clasped together the whole time")), ("Hands {}.", L5("spread wide", "kept apart", "rarely touching", "sometimes touching", "often clasped", "usually clasped", "always clasped"))]
+    if name == "openness": return [("The posture is {}.", L5("very closed, elbows tucked in", "closed", "somewhat closed", "neutral", "somewhat open", "open", "very open, elbows wide")), ("A {} stance.", L5("very closed", "closed", "fairly closed", "neutral", "fairly open", "open", "wide open"))]
+    if name == "hand_height": return [("The hands rest {}.", L5("low in the lap", "in the lap", "just above the lap", "at the waist", "just below the chest", "at the chest", "up high")), ("Hands held {}.", L5("very low", "low", "fairly low", "mid", "fairly high", "high", "very high"))]
+    if name == "lean": return [("Leans {}.", L5("far back", "back", "slightly back", "upright", "slightly forward", "forward", "far forward")), ("The upper body is {}.", L5("tilted well back", "tilted back", "tilted a little back", "upright", "tilted a little forward", "tilted forward", "tilted well forward"))]
+    if name == "head_pitch": return [("Looks {}.", L5("up at the ceiling", "up", "slightly up", "straight ahead", "slightly down", "down", "down at the floor")), ("The head is {}.", L5("tipped back", "raised", "slightly raised", "level", "slightly lowered", "lowered", "bowed low"))]
+    if name == "reach": return [("The gestures are {}.", L5("absent", "tiny", "small", "modest", "fairly expressive", "expressive", "big and reaching")), ("The arms reach {}.", L5("nowhere", "barely", "a little", "some", "fairly far", "far", "very far"))]
     part, stat = name.split("_", 1); pw = PARTW[part]
-    if stat == "speed": return [(f"The {pw} moves {{}}.", L5("very slowly", "slowly", "at a normal pace", "quickly", "very quickly")), (f"{pw.capitalize()} movement is {{}}.", L5("very low", "low", "average", "high", "very high")), (f"A {{}} {pw}.", L5("very still", "quiet", "ordinary", "lively", "very lively"))]
-    if stat == "jitter": return [(f"The {pw} motion is {{}}.", L5("very smooth", "smooth", "ordinary", "jittery", "very jittery")), (f"{pw.capitalize()} movements are {{}}.", L5("very fluid", "fluid", "normal", "twitchy", "very twitchy"))]
+    if stat == "speed": return [(f"The {pw} moves {{}}.", L5("very slowly", "slowly", "a little slowly", "at a normal pace", "a little quickly", "quickly", "very quickly")), (f"{pw.capitalize()} movement is {{}}.", L5("very low", "low", "a bit low", "average", "a bit high", "high", "very high")), (f"A {{}} {pw}.", L5("very still", "quiet", "fairly quiet", "ordinary", "fairly lively", "lively", "very lively"))]
+    if stat == "jitter": return [(f"The {pw} motion is {{}}.", L5("very smooth", "smooth", "fairly smooth", "ordinary", "a little jittery", "jittery", "very jittery")), (f"{pw.capitalize()} movements are {{}}.", L5("very fluid", "fluid", "fairly fluid", "normal", "a little twitchy", "twitchy", "very twitchy"))]
     kind, axis = stat.split("_"); what = AX[part][axis]
-    if kind == "rate": return [(f"{what.capitalize()} are {{}} in number.", L5("very low", "low", "average", "high", "very high")), (f"{{}} {what}.", L5("Almost no", "Few", "Some", "Many", "Constant")), (f"The {what} come {{}}.", L5("very rarely", "rarely", "now and then", "often", "very often"))]
-    return [(f"{what.capitalize()} are {{}} in size.", L5("very low", "low", "average", "high", "very high")), (f"{{}} {what}.", L5("Tiny", "Small", "Medium", "Large", "Huge"))]
+    if kind == "rate": return [(f"{what.capitalize()} are {{}} in number.", L5("very low", "low", "a bit low", "average", "a bit high", "high", "very high")), (f"{{}} {what}.", L5("Almost no", "Few", "Not many", "Some", "Quite a few", "Many", "Constant")), (f"The {what} come {{}}.", L5("very rarely", "rarely", "not often", "now and then", "fairly often", "often", "very often"))]
+    return [(f"{what.capitalize()} are {{}} in size.", L5("very low", "low", "a bit low", "average", "a bit high", "high", "very high")), (f"{{}} {what}.", L5("Tiny", "Small", "Smallish", "Medium", "Largish", "Large", "Huge"))]
 PHR = {n: phrasings(n) for n in DIAL_NAMES}
-level = lambda v: int(np.digitize(v, [-1.5, -0.5, 0.5, 1.5]))
+level = lambda v: int(np.digitize(v, [-1.75, -1.0, -0.35, 0.35, 1.0, 1.75]))
 def describe(z, mention=None, which=None):  # z (ND,) -> one description; mention: bool mask of dials written; which: phrasing index per dial (None = random)
     out = []
     for k, n in enumerate(DIAL_NAMES):
@@ -73,8 +73,8 @@ for ep in range(EPOCHS):
     print(f"epoch {ep} train mse {tot / n:.3f} held-out R^2 per dial: " + ", ".join("%s %.2f" % (n_, v) for n_, v in zip(DIAL_NAMES, r2)), flush=True)
 torch.save(dict(enc=enc.state_dict(), dials=DIAL_NAMES), OUT / "text_dials.pt")
 with torch.no_grad():
-    rounded = np.clip(np.round(P / 1.0) * 1.0, -2, 2); quant = 1 - ((np.array([[[-2, -1, 0, 1, 2][level(v)] for v in row] for row in T_]) - T_) ** 2).mean(0) / T_.var(0)
-print("ceiling from the five levels alone, R^2 per dial: " + ", ".join("%s %.2f" % (n_, v) for n_, v in zip(DIAL_NAMES, quant)), flush=True)
+    rounded = np.clip(np.round(P / 1.0) * 1.0, -2, 2); quant = 1 - ((np.array([[[-2.1, -1.4, -0.7, 0, 0.7, 1.4, 2.1][level(v)] for v in row] for row in T_]) - T_) ** 2).mean(0) / T_.var(0)
+print("ceiling from the seven levels alone, R^2 per dial: " + ", ".join("%s %.2f" % (n_, v) for n_, v in zip(DIAL_NAMES, quant)), flush=True)
 
 # ---- text-commanded vs realized across held-out people ----
 def zstats(z): return ((stats_of(z) - torch.from_numpy(TMU).to(dev).float()) / torch.from_numpy(TSD).to(dev).float()).cpu().numpy()
