@@ -52,9 +52,9 @@ Z = CLIPZ.cpu().numpy(); ND_ = Z.shape[1]
 print("dials:", DIAL_NAMES, flush=True); print("example:", describe(Z[tr_idx[0]]), flush=True)
 
 # ---- encoder ----
-name = "sentence-transformers/all-MiniLM-L6-v2"; tok = AutoTokenizer.from_pretrained(name)
+name = os.environ.get("AMUSE_ENCODER", "sentence-transformers/all-mpnet-base-v2"); tok = AutoTokenizer.from_pretrained(name)
 class Enc(nn.Module):
-    def __init__(s): super().__init__(); s.m = AutoModel.from_pretrained(name); s.head = nn.Linear(384, ND_)
+    def __init__(s): super().__init__(); s.m = AutoModel.from_pretrained(name); s.head = nn.Linear(s.m.config.hidden_size, ND_)
     def forward(s, sents):
         b = tok(sents, padding=True, truncation=True, max_length=256, return_tensors="pt").to(dev); h = s.m(**b).last_hidden_state; m = b["attention_mask"][..., None].float()
         return s.head((h * m).sum(1) / m.sum(1))
