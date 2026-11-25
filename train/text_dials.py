@@ -59,7 +59,7 @@ class Enc(nn.Module):
         b = tok(sents, padding=True, truncation=True, max_length=256, return_tensors="pt").to(dev); h = s.m(**b).last_hidden_state; m = b["attention_mask"][..., None].float()
         return s.head((h * m).sum(1) / m.sum(1))
 enc = Enc().to(dev); opt = torch.optim.AdamW([dict(params=enc.m.parameters(), lr=3e-5), dict(params=enc.head.parameters(), lr=1e-3)])
-EPOCHS, BS = 4, 64
+EPOCHS, BS = int(os.environ.get("AMUSE_EPOCHS", 12)), 64
 for ep in range(EPOCHS):
     perm = rng.permutation(tr_idx); tot = 0.0; n = 0; enc.train()
     for i in range(0, len(perm), BS):
