@@ -1,0 +1,25 @@
+# ruff: noqa: F821  (names come from text_dials.py executed below)
+"""Render the hand-written personas with a saved text encoder at a chosen number of sampling steps, no training. Same 16 held-out clips
+and seed as text_dials.py, npz per clip under AMUSE_OUT/{real,persona<k>}/. Runs on the GPU machine from hf/amuse-lpdm in the amuse env.
+    AMUSE_CKPT=<ckpt> AMUSE_OUT=<dir> AMUSE_TEXT=<text_dials.pt> AMUSE_EXTRA="<trainer flags> --steps 16" AMUSE_GUIDANCE=1 AMUSE_PERSONAS=0,4 python persona_steps.py"""
+import os
+from pathlib import Path
+TD = open(Path(__file__).resolve().parent / "text_dials.py").read()  # not "src", the head below rebinds that name
+exec(compile(TD.split("enc = Enc().to(dev)")[0], "text_dials_head", "exec"))  # data, phrasings, the Enc class
+enc = Enc().to(dev); enc.load_state_dict(torch.load(os.environ["AMUSE_TEXT"], map_location=dev)["enc"]); enc.eval()
+exec(compile("def zstats" + TD.split("def zstats")[1].split("by_p = {}")[0], "text_dials_gen", "exec"))  # zstats, gen
+tail = TD.split("# hand-written personas")[1]
+PERSONAS = eval("[" + tail.split("PERSONAS = [")[1].split("]\n")[0] + "]")
+idx = te_idx[::max(1, len(te_idx) // 16)][:16]; full = poses[np.sort(idx)].astype(np.float32)
+def dump(d, name, arr):
+    d.mkdir(parents=True, exist_ok=True)
+    for k, i in enumerate(np.sort(idx)):
+        r = rows[i]
+        np.savez(d / f"{r['file_id']}_{int(float(r['start_s'])):04d}_{name}.npz", betas=np.zeros(300, np.float32), poses=arr[k].reshape(T, 165).astype(np.float32),
+                 expressions=np.zeros((T, 100), np.float32), trans=np.tile([0, 1.28, 0], (T, 1)).astype(np.float32), model="smplx2020", gender="neutral", mocap_frame_rate=30)
+dump(OUT / "real", "gt", full)
+with torch.no_grad():
+    for k in [int(x) for x in os.environ.get("AMUSE_PERSONAS", "0,4").split(",")]:
+        d = enc([PERSONAS[k]]).cpu().numpy()[0]; torch.manual_seed(0); z, g = gen(idx, d[None]); g = to_aa(z, full); dump(OUT / f"persona{k}", "gen", g)
+        print("persona %d steps %s rendered" % (k, a.steps), flush=True)
+print("PERSONA_STEPS_DONE", flush=True)
