@@ -58,7 +58,7 @@ ap.add_argument("--no-audio", action="store_true", help="zero the three AMUSE au
 ap.add_argument("--dial-loss", type=float, default=0, help="wide, x0, persona: weight of the realized-dial loss, the head speed and nod-band pitch std of the clean prediction against the person's own values (z-scored across people), so the dial input is needed to lower the loss; 0 = off")
 ap.add_argument("--dial-steps", type=int, default=0, help="with --dial-loss: score a short DDIM sample of this many steps (gradients through every step) instead of the clean prediction at a random noise level; 0 = clean prediction")
 ap.add_argument("--dial-batch", type=int, default=8, help="with --dial-steps: clips per training step that get the short sample")
-ap.add_argument("--event-stats", action="store_true", help="with --pose-stats: three complete-movement dials from the wrist paths, soft counts per clip of hand-to-hand touches (the wrists come within 15 cm), face approaches (a wrist comes within 25 cm of the head) and hand excursions (a wrist leaves its resting spot by over 8 cm), each gate smoothed over 9 frames so a blip is not a movement")
+ap.add_argument("--event-stats", action="store_true", help="with --pose-stats: two complete-movement dials from the wrist paths, soft counts per clip of hand-to-hand touches (the wrists come within 15 cm) and hand excursions (a wrist leaves its resting spot by over 8 cm), each gate smoothed over 9 frames so a blip is not a movement")
 ap.add_argument("--pen-loss", type=float, default=0, help="with --dial-steps: weight on the penetration penalty, the wrists of the short sample charged per meter they sit closer than 8 cm in front of the spine line while inside the trunk's outline (forward kinematics as in --pose-stats)")
 ap.add_argument("--style-code", type=int, default=0, help="wide: width of a learned style code, a small encoder reads the real clip into this many numbers that go in as one more token; dropped per clip with --code-drop so the dials stay in charge")
 ap.add_argument("--code-drop", type=float, default=0.5, help="share of training clips whose style code is zeroed")
@@ -88,7 +88,7 @@ BODY_J = [JOINTS.index(j) for j in range(1, 22) if j in JOINTS]  # the listen_sc
 STAT_NAMES += ((["still"] if len(BODY_J) > 2 else []) + (["head_regular"] if 15 in JOINTS else [])) if a.trait_stats else []  # trait-shaped: share of still frames (body speed under 0.1 deg per frame), regularity of the head's 1-4 Hz pitch rhythm
 POSE_NAMES = ["hands_together", "openness", "hand_height", "lean", "head_pitch", "reach"]
 if a.pose_stats: assert all(j in JOINTS for j in range(22)); STAT_NAMES += POSE_NAMES
-EVENT_NAMES = ["touch_events", "face_events", "hand_excursions"]
+EVENT_NAMES = ["touch_events", "hand_excursions"]  # no face dial: real listening clips have 0.02 face approaches per clip, p95 zero (event_check.py 2026-11-25)
 if a.event_stats: assert a.pose_stats; STAT_NAMES += EVENT_NAMES
 NS = len(STAT_NAMES)  # motion statistics, the ones stats_of measures
 DIAL_NAMES = STAT_NAMES + (["valence", "arousal"] if a.emotion else [])
@@ -297,7 +297,6 @@ def stats_of(x):  # (B,T,NF) normalized features -> (B, 8*parts): per part the s
         if a.event_stats:  # complete hand movements: soft count of entries into a state, the positive steps of a 9-frame-smoothed gate
             entries = lambda g: F.avg_pool1d(g[:, None], 9, 1, 4)[:, 0].diff(dim=1).clamp_min(0).sum(1)
             out.append(entries(torch.sigmoid((0.15 - d(20, 21)) / 0.02)))  # touches: the wrists come within 15 cm
-            out.append(entries(torch.sigmoid((0.25 - torch.minimum(d(20, 15), d(21, 15))) / 0.02)))  # face approaches: a wrist comes within 25 cm of the head
             out.append(sum(entries(torch.sigmoid(((P[:, :, w] - P[:, :, w].mean(1, keepdim=True)).norm(dim=-1) - 0.08) / 0.01)) for w in (20, 21)))  # excursions: a wrist leaves its resting spot by over 8 cm
     return torch.stack(out, 1)
 LEVELS = ("very low", "low", "average", "high", "very high")
