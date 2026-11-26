@@ -72,6 +72,8 @@ ap.add_argument("--emotion", action="store_true", help="with --dial-source clip:
 ap.add_argument("--emo-loss", type=float, default=0, help="with --emotion: weight of the emotion term of the dial loss, the generated clip's motion statistics read through a ridge fit (real clips: z-scored statistics -> valence, arousal) against the clip's own valence and arousal; 0 = the emotion dials are inputs only")
 ap.add_argument("--dial-text", action="store_true", help="with --dial-source clip: the clip's statistics are written as one plain sentence (five words per statistic, very low to very high), embedded with MiniLM (384-d) and fed on the text token in place of the dial token; the dial-loss targets stay the clip's statistics")
 ap.add_argument("--dec-loss", type=float, default=0, help="with --dial-text: weight of the decoder loss, a small MLP from the z-scored statistics back to the sentence embedding (cosine), fit on the real clips, and the generated clip's statistics must decode back to the sentence it was given; 0 = off")
+ap.add_argument("--dial-drop", type=float, default=0, help="with --dial-source clip: share of each training clip's dials zeroed at random (unknown = average), in the diffusion loss and in the short sample, where the dial loss then counts only the dials that were given; the rest has to come from the noise and the audio; 0 = off")
+ap.add_argument("--audio-guidance", type=float, default=0, help="sampling: guidance on the speaker audio alone, the second pass drops only the audio vectors and the frame audio and keeps the dials; replaces --guidance when set")
 ap.add_argument("--dial-noise", type=float, default=0, help="with --dial-loss: std of Gaussian noise added to the z-scored dial inputs during training (the targets stay the person's own), so the dial vector cannot serve as a person id; 0 = off")
 ap.add_argument("--frames", type=int, default=300, help="frames per chunk (300 for the 10 s listener chunks, 120 for the 4 s behavior windows)")
 a = ap.parse_args()
@@ -253,6 +255,7 @@ def conds_of(idx, drop, noise=0.0):
     if a.no_audio: c[:3] = [torch.zeros_like(x) for x in c[:3]]
     if noise > 0: c[4] = c[4] + noise * torch.randn_like(c[4]) * (c[4].abs().sum(1, keepdim=True) > 0)  # people without dials stay at zero
     if drop > 0:
+        if a.dial_drop: c[4] = c[4] * (torch.rand_like(c[4]) >= a.dial_drop)
         keep = lambda shape: (torch.rand(shape, device=dev) >= drop).float()
         c = [x * keep((len(idx), 1, 1)) for x in c[:3]] + [c[3] * keep((len(idx),)).long(), c[4] * keep((len(idx), 1)), c[5] * keep((len(idx), 1, 1)), c[6] * keep((len(idx), 1)),
              torch.where(keep((len(idx),)) > 0, c[7], torch.full_like(c[7], 3)), c[8], c[9] * (torch.rand((len(idx), 1), device=dev) >= a.code_drop).float()]
@@ -364,11 +367,12 @@ if a.dial_loss or a.dial_source == "clip":
         for i, r in enumerate(rows):
             if r["participant"] in per: TGT[i] = torch.from_numpy((per[r["participant"]] - TMU) / TSD).to(dev).float()
         print("dial loss targets: %d people, " % len(per) + ", ".join("%s %.3f +- %.3f" % (n, TMU[i], TSD[i]) for i, n in enumerate(STAT_NAMES)), flush=True)
-def dial_loss_of(x0, b, c):  # z-scored stat error of the clean prediction, on clips whose dials were given (not dropped) and whose person has targets
+def dial_loss_of(x0, b, c, given=None):  # z-scored stat error of the clean prediction, on clips whose dials were given (not dropped) and whose person has targets
     tgt = TGT[np.sort(b)]; ok = (c[CK].abs().sum(1) > 0) & ~torch.isnan(tgt[:, :NS]).any(1)
     if ok.sum() == 0: return x0.sum() * 0
     z = (stats_of(x0[ok]) - torch.from_numpy(TMU).to(dev).float()) / torch.from_numpy(TSD).to(dev).float()
-    loss = ((z - tgt[ok, :NS])[:, :a.dial_nstats or None] ** 2).mean()
+    e = (z - tgt[ok, :NS])[:, :a.dial_nstats or None] ** 2
+    loss = e.mean() if given is None else (e * given[ok, :e.shape[1]]).sum() / given[ok, :e.shape[1]].sum().clamp_min(1)  # only the dials the sample was given
     if a.emo_loss:  # the generated motion read as emotion through the ridge, against the clip's own valence and arousal where known
         te = tgt[ok, NS:]; has = ~torch.isnan(te).any(1)
         if has.sum() > 0: loss = loss + a.emo_loss * ((z[has] @ torch.from_numpy(EW).to(dev).float() + torch.from_numpy(EB).to(dev).float() - te[has]) ** 2).mean()
@@ -390,6 +394,7 @@ def sample(conds, B, guidance):
     sched = ddim; sched.set_timesteps(a.steps or model.num_inference_timesteps)
     z = torch.randn((B, T, NF) if a.raw else (B, S, D), device=dev) * sched.init_noise_sigma
     zero = [torch.zeros_like(c) for c in conds]; zero[7] = torch.full_like(conds[7], 3); zero[8] = conds[8]  # the unconditioned gate is "unknown", not the busiest class
+    if a.audio_guidance: zero = [torch.zeros_like(c) if i in (0, 1, 2, 5) else c for i, c in enumerate(conds)]; guidance = a.audio_guidance
     for t in sched.timesteps.to(dev):
         e_c = den(sample=z, timestep=t, con_hidden=conds[0], emo_hidden=conds[1], sty_hidden=conds[2], lengths=[T] * B, **kw(conds))[0]
         e_u = den(sample=z, timestep=t, con_hidden=zero[0], emo_hidden=zero[1], sty_hidden=zero[2], lengths=[T] * B, **kw(zero))[0]
@@ -493,7 +498,9 @@ for epoch in range(start, a.epochs):
             loss = diff
             if a.dial_loss:
                 if a.dial_steps:
-                    b8 = np.sort(b)[:a.dial_batch]; c8 = conds_of(b8, 0.0, a.dial_noise); x8 = short_sample(c8, len(b8), a.dial_steps); dl = dial_loss_of(x8, b8, c8)
+                    b8 = np.sort(b)[:a.dial_batch]; c8 = conds_of(b8, 0.0, a.dial_noise); given = None
+                    if a.dial_drop: given = (torch.rand_like(c8[4]) >= a.dial_drop).float(); given[:, 0] = 1; c8[4] = c8[4] * given  # one dial always stays so the clip counts as given
+                    x8 = short_sample(c8, len(b8), a.dial_steps); dl = dial_loss_of(x8, b8, c8, given)
                     if a.pen_loss:
                         pl = pen_of(x8); loss = loss + a.pen_loss * pl; agg["pen"] += pl.item()
                         with torch.no_grad(): agg["pen_real"] += pen_of(feats_of(b8)).item()

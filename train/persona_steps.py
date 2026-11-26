@@ -1,7 +1,8 @@
 # ruff: noqa: F821  (names come from text_dials.py executed below)
 """Render the hand-written personas with a saved text encoder at a chosen number of sampling steps, no training. Same 16 held-out clips
 and seed as text_dials.py, npz per clip under AMUSE_OUT/{real,persona<k>}/. Runs on the GPU machine from hf/amuse-lpdm in the amuse env.
-    AMUSE_CKPT=<ckpt> AMUSE_OUT=<dir> AMUSE_TEXT=<text_dials.pt> AMUSE_EXTRA="<trainer flags> --steps 16" AMUSE_GUIDANCE=1 AMUSE_PERSONAS=0,4 python persona_steps.py"""
+    AMUSE_CKPT=<ckpt> AMUSE_OUT=<dir> AMUSE_TEXT=<text_dials.pt> AMUSE_EXTRA="<trainer flags> --steps 16" AMUSE_GUIDANCE=1 AMUSE_PERSONAS=0,4 python persona_steps.py
+AMUSE_SWAP=1 also renders persona<k>_swap, the same noise and dials with the next clip's audio. AMUSE_KEEP=1.0 zeroes the written dials under that size (left to the model)."""
 import os
 from pathlib import Path
 TD = open(Path(__file__).resolve().parent / "text_dials.py").read()  # not "src", the head below rebinds that name
@@ -20,6 +21,11 @@ def dump(d, name, arr):
 dump(OUT / "real", "gt", full)
 with torch.no_grad():
     for k in [int(x) for x in os.environ.get("AMUSE_PERSONAS", "0,4").split(",")]:
-        d = enc([PERSONAS[k]]).cpu().numpy()[0]; torch.manual_seed(0); z, g = gen(idx, d[None]); g = to_aa(z, full); dump(OUT / f"persona{k}", "gen", g)
+        d = enc([PERSONAS[k]]).cpu().numpy()[0]; d = d * (np.abs(d) >= float(os.environ.get("AMUSE_KEEP", 0)))
+        torch.manual_seed(0); z, g = gen(idx, d[None]); g = to_aa(z, full); dump(OUT / f"persona{k}", "gen", g)
+        if os.environ.get("AMUSE_SWAP"):
+            c = conds_of(idx, 0.0); c[4] = torch.as_tensor(d[None], dtype=torch.float32, device=dev).expand(len(idx), -1).clone()
+            for j in (0, 1, 2, 5): c[j] = c[j].roll(1, 0)
+            torch.manual_seed(0); z = sample(c, len(idx), a.guidance); dump(OUT / f"persona{k}_swap", "gen", to_aa(z, full))
         print("persona %d steps %s rendered" % (k, a.steps), flush=True)
 print("PERSONA_STEPS_DONE", flush=True)
