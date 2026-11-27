@@ -2,7 +2,7 @@
 """Render the hand-written personas with a saved text encoder at a chosen number of sampling steps, no training. Same 16 held-out clips
 and seed as text_dials.py, npz per clip under AMUSE_OUT/{real,persona<k>}/. Runs on the GPU machine from hf/amuse-lpdm in the amuse env.
     AMUSE_CKPT=<ckpt> AMUSE_OUT=<dir> AMUSE_TEXT=<text_dials.pt> AMUSE_EXTRA="<trainer flags> --steps 16" AMUSE_GUIDANCE=1 AMUSE_PERSONAS=0,4 python persona_steps.py
-AMUSE_SWAP=1 also renders persona<k>_swap, the same noise and dials with the next clip's audio. AMUSE_KEEP=1.0 zeroes the written dials under that size (left to the model)."""
+AMUSE_SWAP=1 also renders persona<k>_swap, the same noise and dials with the next clip's audio. AMUSE_RESID=1.0 gives every clip the written dials plus a real within-person residual (times that scale), so the clips of one persona differ. AMUSE_KEEP=1.0 zeroes the written dials under that size (left to the model)."""
 import os
 from pathlib import Path
 TD = open(Path(__file__).resolve().parent / "text_dials.py").read()  # not "src", the head below rebinds that name
@@ -19,12 +19,22 @@ def dump(d, name, arr):
         np.savez(d / f"{r['file_id']}_{int(float(r['start_s'])):04d}_{name}.npz", betas=np.zeros(300, np.float32), poses=arr[k].reshape(T, 165).astype(np.float32),
                  expressions=np.zeros((T, 100), np.float32), trans=np.tile([0, 1.28, 0], (T, 1)).astype(np.float32), model="smplx2020", gender="neutral", mocap_frame_rate=30)
 dump(OUT / "real", "gt", full)
+RES = float(os.environ.get("AMUSE_RESID", 0))
+if RES:
+    Z = CLIPZ[tr_idx].cpu().numpy(); who = np.array([rows[i]["participant"] for i in tr_idx])
+    POOL = np.concatenate([Z[who == p] - Z[who == p].mean(0) for p in np.unique(who) if (who == p).sum() >= 8])
+    print("residual pool %d clips, std per dial %.2f; all training clips %.2f; the 16 clips' own dials %.2f" % (len(POOL), POOL.std(0).mean(), Z.std(0).mean(), CLIPZ[np.sort(idx)].cpu().numpy().std(0).mean()), flush=True)
+    if os.environ.get("AMUSE_RESID_OWN"): POOL = None  # check: the 16 clips' own dials recentered on the written ones
 with torch.no_grad():
     for k in [int(x) for x in os.environ.get("AMUSE_PERSONAS", "0,4").split(",")]:
         d = enc([PERSONAS[k]]).cpu().numpy()[0]; d = d * (np.abs(d) >= float(os.environ.get("AMUSE_KEEP", 0)))
-        torch.manual_seed(0); z, g = gen(idx, d[None]); g = to_aa(z, full); dump(OUT / f"persona{k}", "gen", g)
+        d = d[None]
+        if RES:  # a person is a spread of clips: each clip gets the written dials plus how one real training clip differs from its own person's mean, scaled
+            own = CLIPZ[np.sort(idx)].cpu().numpy()
+            d = d + RES * (own - own.mean(0) if POOL is None else POOL[np.random.default_rng(k).choice(len(POOL), len(idx), replace=False)])
+        torch.manual_seed(0); z, g = gen(idx, d); g = to_aa(z, full); dump(OUT / f"persona{k}", "gen", g)
         if os.environ.get("AMUSE_SWAP"):
-            c = conds_of(idx, 0.0); c[4] = torch.as_tensor(d[None], dtype=torch.float32, device=dev).expand(len(idx), -1).clone()
+            c = conds_of(idx, 0.0); c[4] = torch.as_tensor(d, dtype=torch.float32, device=dev).expand(len(idx), -1).clone()
             for j in (0, 1, 2, 5): c[j] = c[j].roll(1, 0)
             torch.manual_seed(0); z = sample(c, len(idx), a.guidance); dump(OUT / f"persona{k}_swap", "gen", to_aa(z, full))
         print("persona %d steps %s rendered" % (k, a.steps), flush=True)
