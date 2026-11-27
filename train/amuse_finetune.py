@@ -91,6 +91,7 @@ ap.add_argument("--dial-last", type=int, default=0, help="with --dial-steps: onl
 ap.add_argument("--dial-drop", type=float, default=0, help="with --dial-source clip: share of each training clip's dials zeroed at random (unknown = average), in the diffusion loss and in the short sample, where the dial loss then counts only the dials that were given; the rest has to come from the noise and the audio; 0 = off")
 ap.add_argument("--audio-guidance", type=float, default=0, help="sampling: guidance on the speaker audio alone, the second pass drops only the audio vectors and the frame audio and keeps the dials; replaces --guidance when set")
 ap.add_argument("--dial-noise", type=float, default=0, help="with --dial-loss: std of Gaussian noise added to the z-scored dial inputs during training (the targets stay the person's own), so the dial vector cannot serve as a person id; 0 = off")
+ap.add_argument("--streams", action="store_true", help="wide, full body: three streams in one denoiser (head with jaw and eyes; torso with arms and hands; legs with the root), each with its own input, transformer, output, condition and dial layers on its own feature columns. Before every layer a stream adds a small MLP of the other two streams' frame tokens, read without gradient, so a part's loss updates only its own stream. Resumed from a whole-body checkpoint, every stream starts as a copy of it")
 ap.add_argument("--frames", type=int, default=300, help="frames per chunk (300 for the 10 s listener chunks, 120 for the 4 s behavior windows)")
 a = ap.parse_args()
 if a.arch == "wide": a.raw = True; a.norm = True
@@ -99,6 +100,9 @@ CK = 6 if a.dial_text else 4  # the condition slot the dial loss controls: the t
 torch.manual_seed(a.seed); np.random.seed(a.seed)
 PARTS = dict(all=list(range(55)), head=[12, 15], upper=[3, 6, 9, 13, 14, 16, 17, 18, 19, 20, 21] + list(range(25, 55)), lower=[0, 1, 2, 4, 5, 7, 8, 10, 11])
 JOINTS = PARTS[a.parts]; NF = 6 * len(JOINTS) + (3 if a.parts == "all" else 0)  # features per frame: 6D rotation per modeled joint, plus the root translation for the full body
+STREAMS = dict(head=[12, 15, 22, 23, 24], torso=PARTS["upper"], legs=PARTS["lower"])  # --streams: the jaw and eyes go with the head, the root translation with the legs
+COLS = [[6 * j + k for j in js for k in range(6)] + ([330, 331, 332] if n == "legs" else []) for n, js in STREAMS.items()]; INV = np.argsort(sum(COLS, [])).tolist()  # feature columns per stream, and the order that puts the streams' outputs back in the 333 layout
+assert not a.streams or (a.arch == "wide" and a.parts == "all" and not a.cross_attn and sorted(sum(COLS, [])) == list(range(NF)))
 UPF = [6 * JOINTS.index(j) + k for j in (3, 6, 9, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21) if j in JOINTS for k in range(6)]  # feature columns of the upper body
 PART_JOINTS = {"head": [12, 15], "spine": [3, 6, 9], "arms": [16, 17, 18, 19], "hands": [20, 21]}
 STAT_PARTS = [(n, [JOINTS.index(j) for j in js]) for n, js in PART_JOINTS.items() if all(j in JOINTS for j in js)]
@@ -182,25 +186,28 @@ if a.persona:  # training people get indices 1..N, held-out people 0; dials stan
 if a.arch == "wide":
     class WideDenoiser(nn.Module):
         """Plain pre-norm transformer encoder over [time, con, emo, sty] + 300 frame tokens, sine positions, x0 or eps out."""
-        def __init__(s, d, L, heads=8):
+        def __init__(s, d, L, heads=8, nf=NF, link=0):
             super().__init__(); s.d = d
-            s.inp = nn.Linear(NF, d); s.outp = nn.Linear(d, NF); s.cond = nn.ModuleList([nn.Linear(256, d) for _ in range(3)])
+            s.inp = nn.Linear(nf, d); s.outp = nn.Linear(d, nf); s.cond = nn.ModuleList([nn.Linear(256, d) for _ in range(3)])
             s.time = nn.Sequential(nn.Linear(d, d), nn.SiLU(), nn.Linear(d, d))
             s.both = a.persona and a.persona_mode == "both"; s.np = 4 + a.persona + s.both + a.text + a.still_gate + bool(a.style_code)
             if a.still_gate: s.gate = nn.Embedding(4, d)
             if a.text: s.text = nn.Linear(384, d)
             if a.persona: s.dials = nn.Linear(ND, d)
             if a.frame_audio: s.aud = nn.Sequential(nn.LayerNorm(768), nn.Linear(768, d))
-            if a.coarse: s.crs = nn.Linear(NF, d)
+            if a.coarse: s.crs = nn.Linear(nf, d)
             if s.both: s.person = nn.Embedding(N_PEOPLE + 1, d)  # person index 0 = unknown or dropped
-            if a.style_code: s.cenc = nn.Sequential(nn.Linear(NF, 64), nn.GELU(), nn.Linear(64, 64)); s.cout = nn.Linear(128, a.style_code); s.code = nn.Linear(a.style_code, d)
+            if a.style_code: s.cenc = nn.Sequential(nn.Linear(nf, 64), nn.GELU(), nn.Linear(64, 64)); s.cout = nn.Linear(128, a.style_code); s.code = nn.Linear(a.style_code, d)
             pos = torch.arange(T + s.np)[:, None]; div = torch.exp(torch.arange(0, d, 2) * (-np.log(10000.0) / d))
             pe = torch.zeros(T + s.np, d); pe[:, 0::2] = torch.sin(pos * div); pe[:, 1::2] = torch.cos(pos * div); s.register_buffer("pe", pe)
             s.enc = nn.TransformerEncoder(nn.TransformerEncoderLayer(d, heads, 4 * d, 0.1, "gelu", batch_first=True, norm_first=True), L)
             if a.cross_attn: s.enc = nn.TransformerDecoder(nn.TransformerDecoderLayer(d, heads, 4 * d, 0.1, "gelu", batch_first=True, norm_first=True), L)
+            if link:  # a stream of --streams: one small MLP per layer over the other streams' frame tokens (ParCo's coordination), zero at the start so the streams begin independent
+                s.link = nn.ModuleList([nn.Sequential(nn.LayerNorm(link), nn.Linear(link, d), nn.GELU(), nn.Linear(d, d)) for _ in range(L)])
+                for m in s.link: nn.init.zeros_(m[-1].weight); nn.init.zeros_(m[-1].bias)
         def encode(s, f):  # (B,T,NF) normalized features -> (B, style_code): per-frame features pooled by mean and std over time
             h = s.cenc(f); return s.cout(torch.cat([h.mean(1), h.std(1)], -1))
-        def forward(s, sample, timestep, con_hidden, emo_hidden, sty_hidden, lengths=None, person=None, dials=None, frame_audio=None, text=None, gate=None, coarse=None, code=None):
+        def embed(s, sample, timestep, con_hidden, emo_hidden, sty_hidden, lengths=None, person=None, dials=None, frame_audio=None, text=None, gate=None, coarse=None, code=None):  # -> the prefix tokens (list) and the frame tokens, before positions
             B = sample.shape[0]; t = torch.as_tensor(timestep, device=sample.device).expand(B).float()
             half = s.d // 2; fr = torch.exp(-np.log(10000.0) * torch.arange(half, device=sample.device) / half)
             te = s.time(torch.cat([torch.sin(t[:, None] * fr), torch.cos(t[:, None] * fr)], -1))[:, None]
@@ -212,10 +219,26 @@ if a.arch == "wide":
             if a.style_code: toks.append(s.code(code)[:, None])
             fr_tok = s.inp(sample) + (s.aud(frame_audio) if a.frame_audio else 0) + (s.crs(coarse) if a.coarse else 0)
             if a.cond_frames: fr_tok = fr_tok + torch.stack(toks, 0).sum(0)
+            return toks, fr_tok
+        def forward(s, **k):
+            toks, fr_tok = s.embed(**k)
             if a.cross_attn: return (s.outp(s.enc(fr_tok + s.pe[s.np:], torch.cat(toks, 1) + s.pe[:s.np])),)
             x = torch.cat(toks + [fr_tok], 1) + s.pe
             return (s.outp(s.enc(x)[:, s.np:]),)
-    den = WideDenoiser(a.width, a.layers).to(dev)
+    class PartDenoiser(nn.Module):
+        """--streams: three WideDenoisers (head, torso, legs), each on its own feature columns with its own weights and its own condition and dial layers. Before every layer a stream adds its link MLP of the other two streams' frame tokens, read without gradient: the parts see each other, a part's loss updates only its own stream."""
+        def __init__(s, d, L):
+            super().__init__(); s.st = nn.ModuleList([WideDenoiser(d, L, nf=len(c), link=2 * d) for c in COLS])
+        def encode(s, f): return torch.cat([st.encode(f[..., c]) for st, c in zip(s.st, COLS)], -1)  # one style code per stream, side by side
+        def forward(s, sample, coarse=None, code=None, **k):
+            n, sc = s.st[0].np, a.style_code
+            xs = [st.embed(sample=sample[..., c], coarse=coarse[..., c] if a.coarse else None, code=code[:, i * sc:(i + 1) * sc] if sc else None, **k) for i, (st, c) in enumerate(zip(s.st, COLS))]
+            xs = [torch.cat(toks + [fr], 1) + st.pe for st, (toks, fr) in zip(s.st, xs)]
+            for l in range(len(s.st[0].enc.layers)):
+                fr = [x[:, n:].detach() for x in xs]
+                xs = [st.enc.layers[l](torch.cat([x[:, :n], x[:, n:] + st.link[l](torch.cat(fr[:i] + fr[i + 1:], -1))], 1)) for i, (st, x) in enumerate(zip(s.st, xs))]
+            return (torch.cat([st.outp(x[:, n:]) for st, x in zip(s.st, xs)], -1)[..., INV],)
+    den = (PartDenoiser if a.streams else WideDenoiser)(a.width, a.layers).to(dev)
     print(f"wide denoiser: {sum(p.numel() for p in den.parameters()) / 1e6:.1f} M params", flush=True)
 for p in list(vae.parameters()) + list(den.parameters()): p.requires_grad = True
 
@@ -425,7 +448,7 @@ def den_at(t):  # the denoiser for this sampling timestep: with --early, a secon
     if not a.early: return den
     if not EARLY:
         ck2 = torch.load(a.early, map_location=dev); d2 = copy.deepcopy(den); cur = den.state_dict(); sd2 = {k: v for k, v in ck2["denoiser"].items() if k != "pe"}
-        if sd2["dials.weight"].shape != cur["dials.weight"].shape:
+        if "dials.weight" in sd2 and sd2["dials.weight"].shape != cur["dials.weight"].shape:
             old = [n for n in DIAL_NAMES if not any(n in names and not ck2["args"].get(flag) for flag, names in NEW_BY_FLAG.items())]
             w = torch.zeros_like(cur["dials.weight"]); w[:, [DIAL_NAMES.index(n) for n in old]] = sd2["dials.weight"].to(w); sd2["dials.weight"] = w
         print("early model:", a.early, "from timestep", a.early_t, "missing", d2.load_state_dict(sd2, strict=False).missing_keys, flush=True); EARLY["m"] = d2.eval()
@@ -536,6 +559,9 @@ if a.resume:
     if "dials.weight" in ck["denoiser"] and "dials.weight" not in sd_ and ck["denoiser"]["dials.weight"].shape[1] == len(old) and a.dial_source == "clip":  # dials were added: keep the columns of the ones the checkpoint knows, the new ones start at zero
         w = torch.zeros_like(cur["dials.weight"]); w[:, [DIAL_NAMES.index(n) for n in old]] = ck["denoiser"]["dials.weight"].to(w); sd_["dials.weight"] = w; sd_["dials.bias"] = ck["denoiser"]["dials.bias"]
         print("resume: dial columns kept for", len(old), "dials, new:", [n for n in DIAL_NAMES if n not in old], flush=True)
+    if a.streams and not any(k.startswith("st.") for k in sd_):  # a whole-body checkpoint: every stream starts as a copy of it, the layers that touch the pose features cut to the stream's own columns; the link layers start at zero
+        sd_ = {f"st.{i}.{k}": v[:, c] if k in ("inp.weight", "cenc.0.weight", "crs.weight") else v[c] if k in ("outp.weight", "outp.bias") else v for i, c in enumerate(COLS) for k, v in sd_.items()}
+        print("resume: three streams copied from a whole-body checkpoint", flush=True)
     miss = den.load_state_dict(sd_, strict=False).missing_keys
     if miss: print("resume: new modules", sorted({k.split(".")[0] for k in miss}), flush=True)
 ema = copy.deepcopy(den) if a.ema else None
@@ -550,6 +576,9 @@ for epoch in range(start, a.epochs):
             noise = torch.randn_like(f); t = torch.randint(0, nsc["num_train_timesteps"], (B,), device=dev); c = conds_of(b, a.cond_drop, a.dial_noise)
             pred = den(sample=train_sched.add_noise(f, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B, **kw(c))[0]
             assert pred.shape == f.shape, pred.shape
+            if a.streams and a.max_steps and step == 0:  # smoke run: a loss on the head columns alone must reach no weight of the torso and legs streams
+                gs = torch.autograd.grad(pred[..., COLS[0]].pow(2).sum(), [q for st in den.st[1:] for q in st.parameters()], retain_graph=True, allow_unused=True)
+                assert all(g is None or not g.any() for g in gs); print("streams: head loss reaches no torso or legs weight", flush=True)
             tgt = target_of(f, noise); diff = F.mse_loss(pred, tgt)
             if a.min_snr > 0 or a.still_weight != 1 or PART:
                 e = (F.mse_loss(pred, tgt, reduction="none") * PW).mean(-1)  # (B,T), per-feature part weights
