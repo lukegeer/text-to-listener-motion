@@ -40,7 +40,7 @@ with torch.no_grad():
         if RES:  # a person is a spread of clips: each clip gets the written dials plus how one real training clip differs from its own person's mean, scaled
             own = CLIPZ[np.sort(idx)].cpu().numpy()
             d = d + RES * (own - own.mean(0) if POOL is None else POOL[np.random.default_rng(k).choice(len(POOL), len(idx), replace=False)])
-        torch.manual_seed(0); z, g = gen(idx, d); g = to_aa(z, full); dump(OUT / f"persona{k}", "gen", g)
+        torch.manual_seed(int(os.environ.get("AMUSE_PSEED", 0))); z, g = gen(idx, d); g = to_aa(z, full); dump(OUT / f"persona{k}", "gen", g)
         if os.environ.get("AMUSE_SWAP"):
             c = conds_of(idx, 0.0); c[4] = torch.as_tensor(d, dtype=torch.float32, device=dev).expand(len(idx), -1).clone()
             for j in (0, 1, 2, 5): c[j] = c[j].roll(1, 0)
