@@ -75,7 +75,19 @@ ap.add_argument("--dec-loss", type=float, default=0, help="with --dial-text: wei
 ap.add_argument("--side-stats", action="store_true", help="with --pose-stats: one more posture dial, how far to the person's left of the pelvis the hands rest (wrist midpoint, m), so the description says where the hands sit side to side and the dial loss holds them there")
 ap.add_argument("--pose-weight", type=float, default=1, help="with --pose-stats and --dial-loss: weight of the posture dials inside the dial loss (1 = same as the motion dials)")
 ap.add_argument("--dial-pairs", action="store_true", help="with --dial-steps: the short sample is drawn twice per clip from two noises (half as many clips), and the dial loss is on the pair's mean statistics, so the description holds on average and the loss no longer pays the model to ignore the noise")
-ap.add_argument("--div-loss", type=float, default=0, help="with --dial-pairs: weight on the squared correlation between the pair's movement (upper body, each feature's time mean removed), so two noises give two differently timed motions; posture is left to the dials")
+ap.add_argument("--div-loss", type=float, default=0, help="with --dial-pairs: weight on the squared correlation between the pair's movement in what the eye sees, the mean over wrist, elbow and neck positions and head rotation (time mean removed), so two noises give two differently timed motions in every one of them; posture is left to the dials")
+ap.add_argument("--wob-loss", type=float, default=0, help="with --dial-steps: weight on the wobble penalty, per cm that the short sample's wrists, elbows, neck and head point sit further from their own 7-frame average (root mean square) than the same real clip's do, so --div-loss cannot be met with fast shaking")
+ap.add_argument("--clip", type=float, default=0, help="clip the gradient norm of the denoiser to this value (0 = no clipping); the gradient through a 16-step sample can explode once the model is pushed to be sensitive to its starting noise")
+ap.add_argument("--early", default="", help="sampling only: a second checkpoint whose denoiser takes the sampling steps at timestep --early-t and above, the loaded checkpoint takes the steps below it")
+ap.add_argument("--early-t", type=float, default=62, help="with --early: the first timestep (counted from the noisy end) that still belongs to the second checkpoint; 62 leaves only the final step of a 16-step sample to the loaded one")
+ap.add_argument("--early-smooth", type=float, default=0, help="with --early: low-pass (Hz) the second checkpoint's clean prediction at the hand-over, 0 = off")
+ap.add_argument("--dial-guide", type=float, default=0, help="sampling only: dial guidance, at every step the clean prediction is moved down the gradient of its own dial error by this share of a Polyak step (0 = off, 1 = the step that would zero the linearized error)")
+ap.add_argument("--dial-guide-t", type=float, default=1001, help="with --dial-guide: only at timesteps below this")
+ap.add_argument("--dial-guide-cap", type=float, default=0.5, help="with --dial-guide: the largest root-mean-square size of one guidance step, in normalized feature units")
+ap.add_argument("--dial-guide-pose", action="store_true", help="with --dial-guide: only the posture dials and the hand side are guided, the movement dials are left to the model's conditioning")
+ap.add_argument("--dial-guide-pen", type=float, default=0, help="with --dial-guide: weight per meter of wrist penetration (pen_of) added to each sample's guided error; 100 makes 1 cm count like one standard deviation of one dial")
+ap.add_argument("--snr-floor", type=float, default=0, help="with --min-snr: the diffusion loss weight is at least this at every noise level (0 = no floor). With x0 prediction the min-SNR weight is the SNR itself at high noise, about 0.01 at the first sampling steps, so those steps are trained by the sample losses alone")
+ap.add_argument("--dial-last", type=int, default=0, help="with --dial-steps: only the last this many steps of the short sample carry gradient (0 = all), the noisy first steps are left to the diffusion loss")
 ap.add_argument("--dial-drop", type=float, default=0, help="with --dial-source clip: share of each training clip's dials zeroed at random (unknown = average), in the diffusion loss and in the short sample, where the dial loss then counts only the dials that were given; the rest has to come from the noise and the audio; 0 = off")
 ap.add_argument("--audio-guidance", type=float, default=0, help="sampling: guidance on the speaker audio alone, the second pass drops only the audio vectors and the frame audio and keeps the dials; replaces --guidance when set")
 ap.add_argument("--dial-noise", type=float, default=0, help="with --dial-loss: std of Gaussian noise added to the z-scored dial inputs during training (the targets stay the person's own), so the dial vector cannot serve as a person id; 0 = off")
@@ -279,6 +291,15 @@ def pen_of(x):  # (B,T,NF) normalized features -> penetration, meters a wrist si
         q = P[:, :, w]; t = (q[..., 1] - pelv[..., 1]) / (neck[..., 1] - pelv[..., 1]).clamp_min(1e-3); dz = q[..., 2] - (pelv + t[..., None] * (neck - pelv))[..., 2]
         inside = ((t > -0.35) & (t < 1.0) & (q[..., 0].abs() < hw) & (dz > -0.12)).float(); pen = pen + (F.relu(0.08 - dz) * inside).mean()
     return pen / 2
+def div_of(x):  # rows 2k and 2k+1 are one clip under two noises: mean over four groups of what the eye sees (wrist, elbow and neck positions by forward kinematics, head and neck rotation; time mean removed) of the squared correlation between the pair
+    f = x * SD + MU; B = f.shape[0]; r6 = f[..., :6 * len(JOINTS)].reshape(B, T, len(JOINTS), 6); _, P = fk_of(p3d.rotation_6d_to_matrix(r6)[:, :, 1:22]); out = 0
+    for g in (P[:, :, [20, 21]], P[:, :, [18, 19]], P[:, :, [12]], r6[:, :, [JOINTS.index(12), JOINTS.index(15)]]):
+        g = g.flatten(2); g = (g - g.mean(1, keepdim=True)).flatten(1); out = out + (F.cosine_similarity(g[0::2], g[1::2], dim=1) ** 2).mean()
+    return out / 4
+def wob_of(x):  # (B,T,NF) normalized features -> (B,) wobble in cm: how far the wrists, elbows, neck and a point 10 cm in front of the head sit from their own 7-frame average, root mean square over frames and points (the fast part of the movement, above about 2 Hz)
+    f = x * SD + MU; B = f.shape[0]; G, P = fk_of(p3d.rotation_6d_to_matrix(f[..., :6 * len(JOINTS)].reshape(B, T, len(JOINTS), 6))[:, :, 1:22])
+    g = torch.cat([P[:, :, [18, 19, 20, 21, 12]], (P[:, :, 15] + 0.1 * G[15][..., 2])[:, :, None]], 2).flatten(2).transpose(1, 2)
+    return 100 * ((g - F.avg_pool1d(g, 7, 1, 3, count_include_pad=False)).pow(2).sum(1).mean(1) / 6 + 1e-7).sqrt()
 def stats_of(x):  # (B,T,NF) normalized features -> (B, 8*parts): per part the speed (deg per frame), then per axis (pitch, yaw, roll summed over the part's joints) the rate (soft count of 1-4 Hz peaks above 1.5 deg) and swing (p99 of the 1-4 Hz motion, deg), then jitter (share of angle-velocity power above 4 Hz); differentiable
     f = x * SD + MU; B = f.shape[0]; m = p3d.rotation_6d_to_matrix(f[..., :6 * len(JOINTS)].reshape(B, T, len(JOINTS), 6))
     eul = torch.rad2deg(p3d.matrix_to_euler_angles(m, "XYZ"))  # (B,T,J,3)
@@ -399,26 +420,53 @@ def decode(z, B):
     r = vae.decode(z=z, lengths=[T] * B)
     return r if r.shape[0] == B else r.permute(1, 0, 2)
 
+EARLY = {}
+def den_at(t):  # the denoiser for this sampling timestep: with --early, a second checkpoint's denoiser takes the steps at --early-t and above (loaded on first use, dials it does not know get zero columns as on resume; the conditions are still encoded by the loaded model)
+    if not a.early: return den
+    if not EARLY:
+        ck2 = torch.load(a.early, map_location=dev); d2 = copy.deepcopy(den); cur = den.state_dict(); sd2 = {k: v for k, v in ck2["denoiser"].items() if k != "pe"}
+        if sd2["dials.weight"].shape != cur["dials.weight"].shape:
+            old = [n for n in DIAL_NAMES if not any(n in names and not ck2["args"].get(flag) for flag, names in NEW_BY_FLAG.items())]
+            w = torch.zeros_like(cur["dials.weight"]); w[:, [DIAL_NAMES.index(n) for n in old]] = sd2["dials.weight"].to(w); sd2["dials.weight"] = w
+        print("early model:", a.early, "from timestep", a.early_t, "missing", d2.load_state_dict(sd2, strict=False).missing_keys, flush=True); EARLY["m"] = d2.eval()
+    return EARLY["m"] if float(t) >= a.early_t else den
 @torch.no_grad()
 def sample(conds, B, guidance):
     sched = ddim; sched.set_timesteps(a.steps or model.num_inference_timesteps)
     z = torch.randn((B, T, NF) if a.raw else (B, S, D), device=dev) * sched.init_noise_sigma
     zero = [torch.zeros_like(c) for c in conds]; zero[7] = torch.full_like(conds[7], 3); zero[8] = conds[8]  # the unconditioned gate is "unknown", not the busiest class
     if a.audio_guidance: zero = [torch.zeros_like(c) if i in (0, 1, 2, 5) else c for i, c in enumerate(conds)]; guidance = a.audio_guidance
-    for t in sched.timesteps.to(dev):
-        e_c = den(sample=z, timestep=t, con_hidden=conds[0], emo_hidden=conds[1], sty_hidden=conds[2], lengths=[T] * B, **kw(conds))[0]
-        e_u = den(sample=z, timestep=t, con_hidden=zero[0], emo_hidden=zero[1], sty_hidden=zero[2], lengths=[T] * B, **kw(zero))[0]
-        out = sched.step(e_u + guidance * (e_c - e_u), t, z, eta=model.eta if a.eta < 0 else a.eta); z = out.prev_sample
-    if a.pred == "x0" and a.final == "x0": z = out.pred_original_sample  # the clean prediction, not the last step's sample with its residual noise
+    ts = sched.timesteps.to(dev)
+    for i, t in enumerate(ts):
+        dn = den_at(t)
+        e_c = dn(sample=z, timestep=t, con_hidden=conds[0], emo_hidden=conds[1], sty_hidden=conds[2], lengths=[T] * B, **kw(conds))[0]
+        e_u = dn(sample=z, timestep=t, con_hidden=zero[0], emo_hidden=zero[1], sty_hidden=zero[2], lengths=[T] * B, **kw(zero))[0]
+        out = sched.step(e_u + guidance * (e_c - e_u), t, z, eta=model.eta if a.eta < 0 else a.eta); z = out.prev_sample; x0f = out.pred_original_sample
+        if a.dial_guide and float(t) < a.dial_guide_t:  # dial guidance: each sample's own clean prediction is moved down the gradient of its own dial error (the z-scored statistics against the dials it was given), a Polyak step of size --dial-guide capped in size; nothing is trained, so every sample keeps the path its noise gave it
+            with torch.enable_grad():
+                x0 = x0f.detach().requires_grad_(True)
+                e = ((stats_of(x0) - torch.from_numpy(TMU).to(dev).float()) / torch.from_numpy(TSD).to(dev).float() - conds[4][:, :NS]) ** 2
+                if a.dial_guide_pose: e = e * torch.tensor([1.0 if n in POSE_NAMES + ["hand_side"] else 0.0 for n in STAT_NAMES], device=dev)  # posture only: the movement dials' gradients are fast shaking, the posture dials' are a shift of the whole clip
+                elif a.pose_weight != 1: e = e * torch.tensor([a.pose_weight if n in POSE_NAMES + ["hand_side"] else 1.0 for n in STAT_NAMES], device=dev)
+                L = e.sum(1)
+                if a.dial_guide_pen: L = L + a.dial_guide_pen * torch.stack([pen_of(x0[k:k + 1]) for k in range(B)])  # the penetration measure of the training penalty, per sample, so a posture is not reached through the trunk
+                g = torch.autograd.grad(L.sum(), x0)[0]
+            d = a.dial_guide * (L / g.flatten(1).pow(2).sum(1).clamp_min(1e-12))[:, None, None] * g; d = torch.nan_to_num(d * (a.dial_guide_cap / d.flatten(1).pow(2).mean(1).sqrt().clamp_min(a.dial_guide_cap))[:, None, None])
+            x0f = x0f - d
+            if i + 1 < len(ts): z = z - sched.alphas_cumprod.to(dev)[ts[i + 1]].sqrt() * d
+        if a.early and a.early_smooth and float(t) >= a.early_t and i + 1 < len(ts) and float(ts[i + 1]) < a.early_t:  # the hand-over: the second model's clean prediction is low-passed inside the sample it passes on, so its fast shaking is gone before the loaded model's steps add their own detail
+            x0 = out.pred_original_sample; X = torch.fft.rfft(x0, dim=1); X[:, int(a.early_smooth * T / 30) + 1:] = 0; z = z + sched.alphas_cumprod.to(dev)[ts[i + 1]].sqrt() * (torch.fft.irfft(X, n=T, dim=1) - x0)
+    if a.pred == "x0" and a.final == "x0": z = x0f  # the clean prediction, not the last step's sample with its residual noise
     if a.smooth and a.raw: Z = torch.fft.rfft(z, dim=1); Z[:, int(a.smooth * T / 30) + 1:] = 0; z = torch.fft.irfft(Z, n=T, dim=1)
     return z if a.raw else decode(z.permute(1, 0, 2), B)
 
 def short_sample(conds, B, steps):  # a few DDIM steps from noise with gradients kept, the clean prediction of the last step, like sample() with --final x0
     sched = ddim; sched.set_timesteps(steps); z = torch.randn((B, T, NF), device=dev) * sched.init_noise_sigma
     if a.dial_pairs: den.eval()  # dropout off, as when sampling: the starting noise has to be the only thing that makes a pair differ
-    for t in sched.timesteps.to(dev):
-        e = den(sample=z, timestep=t, con_hidden=conds[0], emo_hidden=conds[1], sty_hidden=conds[2], lengths=[T] * B, **kw(conds))[0]
-        out = sched.step(e, t, z, eta=model.eta if a.eta < 0 else a.eta); z = out.prev_sample
+    for i, t in enumerate(sched.timesteps.to(dev)):
+        with torch.set_grad_enabled(not a.dial_last or i >= steps - a.dial_last):  # with --dial-last the noisy first steps run without gradient, so the losses on the sample only teach the last steps
+            e = den(sample=z, timestep=t, con_hidden=conds[0], emo_hidden=conds[1], sty_hidden=conds[2], lengths=[T] * B, **kw(conds))[0]
+            out = sched.step(e, t, z, eta=model.eta if a.eta < 0 else a.eta); z = out.prev_sample
     if a.dial_pairs: den.train()
     return out.pred_original_sample
 
@@ -495,7 +543,7 @@ log = open(out / "log.jsonl", "a")
 print("before:", json.dumps(evaluate()), flush=True)
 step = 0
 for epoch in range(start, a.epochs):
-    t0 = time.time(); perm = np.random.permutation(tr_idx); agg = dict(rec=0.0, kl=0.0, diff=0.0, dial=0.0, pen=0.0, pen_real=0.0, div=0.0, n=0)
+    t0 = time.time(); perm = np.random.permutation(tr_idx); agg = dict(rec=0.0, kl=0.0, diff=0.0, dial=0.0, pen=0.0, pen_real=0.0, div=0.0, wob=0.0, wob_real=0.0, gn=0.0, gn_max=0.0, n=0)
     for i in range(0, len(perm) - a.batch + 1, a.batch):
         b = perm[i:i + a.batch]; f = feats_of(b); B = len(b)
         if a.raw:
@@ -508,7 +556,7 @@ for epoch in range(start, a.epochs):
                 if a.still_weight != 1: e = e * (1 + (a.still_weight - 1) * still_mask(b).float())
                 e = e.mean(1)
                 if a.min_snr > 0:
-                    snr = (train_sched.alphas_cumprod.to(dev)[t] / (1 - train_sched.alphas_cumprod.to(dev)[t])); e = e * snr.clamp(max=a.min_snr) / (snr if a.pred == "eps" else 1)
+                    snr = (train_sched.alphas_cumprod.to(dev)[t] / (1 - train_sched.alphas_cumprod.to(dev)[t])); e = e * snr.clamp(a.snr_floor or None, a.min_snr) / (snr if a.pred == "eps" else 1)
                 diff = e.mean()
             if a.vel_weight: diff = diff + a.vel_weight * F.mse_loss(pred[:, 1:] - pred[:, :-1], tgt[:, 1:] - tgt[:, :-1])
             loss = diff
@@ -521,8 +569,11 @@ for epoch in range(start, a.epochs):
                     if a.dial_drop: given = (torch.rand_like(c8[4]) >= a.dial_drop).float(); given[:, 0] = 1; c8[4] = c8[4] * given  # one dial always stays so the clip counts as given
                     x8 = short_sample(c8, len(b8), a.dial_steps); dl = dial_loss_of(x8, b8, c8, given, a.dial_pairs)
                     if a.div_loss:
-                        mv = x8[..., UPF] - x8[..., UPF].mean(1, keepdim=True); dv = (F.cosine_similarity(mv[0::2].flatten(1), mv[1::2].flatten(1), dim=1) ** 2).mean()
+                        dv = div_of(x8)
                         loss = loss + a.div_loss * dv; agg["div"] += dv.item()
+                    if a.wob_loss:
+                        with torch.no_grad(): wr = wob_of(feats_of(b8))
+                        wg = wob_of(x8); loss = loss + a.wob_loss * F.relu(wg - wr).mean(); agg["wob"] += wg.mean().item(); agg["wob_real"] += wr.mean().item()
                     if a.pen_loss:
                         pl = pen_of(x8); loss = loss + a.pen_loss * pl; agg["pen"] += pl.item()
                         with torch.no_grad(): agg["pen_real"] += pen_of(feats_of(b8)).item()
@@ -531,13 +582,17 @@ for epoch in range(start, a.epochs):
                         loss = loss + a.dec_loss * (dec_loss_of(TGT[b8], c8[6]) + dec_loss_of(zg, c8[6]))
                 else: dl = dial_loss_of(pred, b, c)
                 loss = loss + a.dial_loss * dl; agg["dial"] += dl.item()
-            opt.zero_grad(set_to_none=True); loss.backward(); opt.step()
+            opt.zero_grad(set_to_none=True); loss.backward()
+            gn = torch.nn.utils.clip_grad_norm_(den.parameters(), a.clip or float("inf")); agg["gn"] += min(gn.item(), 1e6); agg["gn_max"] = max(agg["gn_max"], gn.item())
+            if not torch.isfinite(gn):  # a non-finite gradient is dropped and counted, the weights stay finite
+                agg["skip"] = agg.get("skip", 0) + 1; opt.zero_grad(set_to_none=True); print(f"ep {epoch} step {step}: non-finite gradient, step skipped ({agg['skip']} this epoch)", flush=True); continue
+            opt.step()
             if a.ema:
                 with torch.no_grad():
                     for e, p in zip(ema.parameters(), den.parameters()): e.lerp_(p, 1 - a.ema)
             agg["diff"] += diff.item(); agg["n"] += 1; step += 1
-            if step % 100 == 0: print(f"ep {epoch} step {step} diff {diff.item():.4f} {time.time() - t0:.0f}s", flush=True)
-            if a.max_steps and step >= a.max_steps: print(f"{a.max_steps} steps in {time.time() - t0:.1f}s", flush=True); sys.exit()
+            if step % 100 == 0: print(f"ep {epoch} step {step} diff {diff.item():.4f} gn {gn.item():.2f} max {agg['gn_max']:.1f} {time.time() - t0:.0f}s", flush=True)
+            if a.max_steps and step >= a.max_steps: print(f"{a.max_steps} steps in {time.time() - t0:.1f}s, gradient norm mean {agg['gn'] / agg['n']:.2f} max {agg['gn_max']:.1f}", flush=True); sys.exit()
             continue
         z, dist = vae.encode(features=f, lengths=[T] * B)
         rst = decode(z, B)
@@ -553,7 +608,7 @@ for epoch in range(start, a.epochs):
         agg["rec"] += rec.item(); agg["kl"] += kl.item(); agg["diff"] += diff.item(); agg["n"] += 1; step += 1
         if step % 100 == 0: print(f"ep {epoch} step {step} rec {rec.item():.5f} kl {kl.item():.3f} diff {diff.item():.4f} {time.time() - t0:.0f}s", flush=True)
         if a.max_steps and step >= a.max_steps: print(f"{a.max_steps} steps in {time.time() - t0:.1f}s, {len(tr_idx) // a.batch} steps per epoch", flush=True); sys.exit()
-    ev = evaluate(); rec_ = {k: agg[k] / max(agg["n"], 1) for k in ("rec", "kl", "diff", "dial", "pen", "pen_real", "div")}
+    ev = evaluate(); rec_ = {k: agg[k] / max(agg["n"], 1) for k in ("rec", "kl", "diff", "dial", "pen", "pen_real", "div", "wob", "wob_real", "gn")}; rec_["gn_max"] = agg["gn_max"]
     line = dict(epoch=epoch, time_s=round(time.time() - t0), train=rec_, test=ev); log.write(json.dumps(line) + "\n"); log.flush()
     print(json.dumps(line), flush=True)
     save(out / "last.pt", epoch)

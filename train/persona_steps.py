@@ -2,7 +2,7 @@
 """Render the hand-written personas with a saved text encoder at a chosen number of sampling steps, no training. Same 16 held-out clips
 and seed as text_dials.py, npz per clip under AMUSE_OUT/{real,persona<k>}/. Runs on the GPU machine from hf/amuse-lpdm in the amuse env.
     AMUSE_CKPT=<ckpt> AMUSE_OUT=<dir> AMUSE_TEXT=<text_dials.pt> AMUSE_EXTRA="<trainer flags> --steps 16" AMUSE_GUIDANCE=1 AMUSE_PERSONAS=0,4 python persona_steps.py
-Without AMUSE_TEXT the personas are five hand-set dial vectors (DP). AMUSE_SWAP=1 also renders persona<k>_swap, the same noise and dials with the next clip's audio. AMUSE_RESID=1.0 gives every clip the written dials plus a real within-person residual (times that scale), so the clips of one persona differ. AMUSE_KEEP=1.0 zeroes the written dials under that size (left to the model)."""
+Without AMUSE_TEXT the personas are five hand-set dial vectors (DP). AMUSE_SWAP=1 also renders persona<k>_swap, the same noise and dials with the next clip's audio. AMUSE_RESID=1.0 gives every clip the written dials plus a real within-person residual (times that scale), so the clips of one persona differ. AMUSE_KEEP=1.0 zeroes the written dials under that size (left to the model). Two-model sampling goes through the trainer flags in AMUSE_EXTRA (--early <second ckpt> --early-t 62)."""
 import os
 from pathlib import Path
 TD = open(Path(__file__).resolve().parent / "text_dials.py").read()  # not "src", the head below rebinds that name
