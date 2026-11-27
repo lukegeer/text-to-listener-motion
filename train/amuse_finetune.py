@@ -92,7 +92,8 @@ ap.add_argument("--dial-drop", type=float, default=0, help="with --dial-source c
 ap.add_argument("--audio-guidance", type=float, default=0, help="sampling: guidance on the speaker audio alone, the second pass drops only the audio vectors and the frame audio and keeps the dials; replaces --guidance when set")
 ap.add_argument("--dial-noise", type=float, default=0, help="with --dial-loss: std of Gaussian noise added to the z-scored dial inputs during training (the targets stay the person's own), so the dial vector cannot serve as a person id; 0 = off")
 ap.add_argument("--streams", action="store_true", help="wide, full body: three streams in one denoiser (head with jaw and eyes; torso with arms and hands; legs with the root), each with its own input, transformer, output, condition and dial layers on its own feature columns. Before every layer a stream adds a small MLP of the other two streams' frame tokens, read without gradient, so a part's loss updates only its own stream. Resumed from a whole-body checkpoint, every stream starts as a copy of it")
-ap.add_argument("--energy-loss", type=float, default=0, help="x0, full body: weight of the motion-energy floor (STEER, arXiv 2607.23840). Per region (neck and head; torso, arms and hands; legs) the energy is the root-mean-square frame-to-frame change of the clean prediction, here of its 5-frame average so frame-level shaking does not count as movement. The loss is charged only where the prediction moves less than 0.9 of its target clip, and fades out at the noisy steps (weight min(SNR,5)/5), where the right prediction is the still mean")
+ap.add_argument("--energy-loss", type=float, default=0, help="x0, full body: weight of the motion-energy floor (STEER, arXiv 2607.23840). Per region (neck and head; torso, arms and hands; legs) the energy is the root-mean-square frame-to-frame change of the clean prediction, here of its 5-frame average so frame-level shaking does not count as movement. The loss is charged only where the prediction moves less than 0.9 of its target clip, at every noise level as in the paper, or with --energy-snr c faded out at the noisy steps (weight min(SNR,c)/c), where the right prediction is the still mean")
+ap.add_argument("--energy-snr", type=float, default=0, help="with --energy-loss: fade the energy floor out at the noisy steps, weight min(SNR,c)/c; 0 = every noise level counts the same. With c = 5 the floor was already met in training (loss 0.00003 beside a diffusion loss of 0.05) and did nothing")
 ap.add_argument("--frames", type=int, default=300, help="frames per chunk (300 for the 10 s listener chunks, 120 for the 4 s behavior windows)")
 a = ap.parse_args()
 if a.arch == "wide": a.raw = True; a.norm = True
@@ -596,7 +597,7 @@ for epoch in range(start, a.epochs):
             loss = diff
             if a.energy_loss:
                 assert a.pred == "x0" and a.parts == "all"; ac = train_sched.alphas_cumprod.to(dev)[t]; er, eg = energy_of(f), energy_of(pred)
-                en = (F.relu(0.9 * er - eg).sum(1) * (ac / (1 - ac)).clamp(max=5) / 5).mean(); loss = loss + a.energy_loss * en; agg["energy"] += en.item()
+                en = (F.relu(0.9 * er - eg).sum(1) * ((ac / (1 - ac)).clamp(max=a.energy_snr) / a.energy_snr if a.energy_snr else 1)).mean(); loss = loss + a.energy_loss * en; agg["energy"] += en.item()
                 if step == 0: print("energy per region (head, torso, legs): real", [round(v, 4) for v in er.mean(0).tolist()], "predicted", [round(v, 4) for v in eg.mean(0).tolist()], "loss", round(en.item(), 4), "diff", round(diff.item(), 4), flush=True)
             if a.dial_loss:
                 if a.dial_steps:
