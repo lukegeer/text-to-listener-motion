@@ -72,6 +72,10 @@ ap.add_argument("--emotion", action="store_true", help="with --dial-source clip:
 ap.add_argument("--emo-loss", type=float, default=0, help="with --emotion: weight of the emotion term of the dial loss, the generated clip's motion statistics read through a ridge fit (real clips: z-scored statistics -> valence, arousal) against the clip's own valence and arousal; 0 = the emotion dials are inputs only")
 ap.add_argument("--dial-text", action="store_true", help="with --dial-source clip: the clip's statistics are written as one plain sentence (five words per statistic, very low to very high), embedded with MiniLM (384-d) and fed on the text token in place of the dial token; the dial-loss targets stay the clip's statistics")
 ap.add_argument("--dec-loss", type=float, default=0, help="with --dial-text: weight of the decoder loss, a small MLP from the z-scored statistics back to the sentence embedding (cosine), fit on the real clips, and the generated clip's statistics must decode back to the sentence it was given; 0 = off")
+ap.add_argument("--side-stats", action="store_true", help="with --pose-stats: one more posture dial, how far to the person's left of the pelvis the hands rest (wrist midpoint, m), so the description says where the hands sit side to side and the dial loss holds them there")
+ap.add_argument("--pose-weight", type=float, default=1, help="with --pose-stats and --dial-loss: weight of the posture dials inside the dial loss (1 = same as the motion dials)")
+ap.add_argument("--dial-pairs", action="store_true", help="with --dial-steps: the short sample is drawn twice per clip from two noises (half as many clips), and the dial loss is on the pair's mean statistics, so the description holds on average and the loss no longer pays the model to ignore the noise")
+ap.add_argument("--div-loss", type=float, default=0, help="with --dial-pairs: weight on the squared correlation between the pair's movement (upper body, each feature's time mean removed), so two noises give two differently timed motions; posture is left to the dials")
 ap.add_argument("--dial-drop", type=float, default=0, help="with --dial-source clip: share of each training clip's dials zeroed at random (unknown = average), in the diffusion loss and in the short sample, where the dial loss then counts only the dials that were given; the rest has to come from the noise and the audio; 0 = off")
 ap.add_argument("--audio-guidance", type=float, default=0, help="sampling: guidance on the speaker audio alone, the second pass drops only the audio vectors and the frame audio and keeps the dials; replaces --guidance when set")
 ap.add_argument("--dial-noise", type=float, default=0, help="with --dial-loss: std of Gaussian noise added to the z-scored dial inputs during training (the targets stay the person's own), so the dial vector cannot serve as a person id; 0 = off")
@@ -83,6 +87,7 @@ CK = 6 if a.dial_text else 4  # the condition slot the dial loss controls: the t
 torch.manual_seed(a.seed); np.random.seed(a.seed)
 PARTS = dict(all=list(range(55)), head=[12, 15], upper=[3, 6, 9, 13, 14, 16, 17, 18, 19, 20, 21] + list(range(25, 55)), lower=[0, 1, 2, 4, 5, 7, 8, 10, 11])
 JOINTS = PARTS[a.parts]; NF = 6 * len(JOINTS) + (3 if a.parts == "all" else 0)  # features per frame: 6D rotation per modeled joint, plus the root translation for the full body
+UPF = [6 * JOINTS.index(j) + k for j in (3, 6, 9, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21) if j in JOINTS for k in range(6)]  # feature columns of the upper body
 PART_JOINTS = {"head": [12, 15], "spine": [3, 6, 9], "arms": [16, 17, 18, 19], "hands": [20, 21]}
 STAT_PARTS = [(n, [JOINTS.index(j) for j in js]) for n, js in PART_JOINTS.items() if all(j in JOINTS for j in js)]
 STAT_NAMES = [f"{n}_{k}" for n, _ in STAT_PARTS for k in ("speed", "rate_pitch", "swing_pitch", "rate_yaw", "swing_yaw", "rate_roll", "swing_roll", "jitter")]
@@ -92,6 +97,8 @@ POSE_NAMES = ["hands_together", "openness", "hand_height", "lean", "head_pitch",
 if a.pose_stats: assert all(j in JOINTS for j in range(22)); STAT_NAMES += POSE_NAMES
 EVENT_NAMES = ["touch_events", "hand_excursions"]  # no face dial: real listening clips have 0.02 face approaches per clip, p95 zero (event_check.py 2026-11-25)
 if a.event_stats: assert a.pose_stats; STAT_NAMES += EVENT_NAMES
+if a.side_stats: assert a.pose_stats; STAT_NAMES += ["hand_side"]
+NEW_BY_FLAG = dict(event_stats=EVENT_NAMES, side_stats=["hand_side"])  # dials a flag adds, for resuming a checkpoint trained without it
 NS = len(STAT_NAMES)  # motion statistics, the ones stats_of measures
 DIAL_NAMES = STAT_NAMES + (["valence", "arousal"] if a.emotion else [])
 ND = len(DIAL_NAMES) if a.dial_source == "clip" else 6  # dial vector width
@@ -301,6 +308,7 @@ def stats_of(x):  # (B,T,NF) normalized features -> (B, 8*parts): per part the s
             entries = lambda g: F.avg_pool1d(g[:, None], 9, 1, 4)[:, 0].diff(dim=1).clamp_min(0).sum(1)
             out.append(entries(torch.sigmoid((0.15 - d(20, 21)) / 0.02)))  # touches: the wrists come within 15 cm
             out.append(sum(entries(torch.sigmoid(((P[:, :, w] - P[:, :, w].mean(1, keepdim=True)).norm(dim=-1) - 0.08) / 0.01)) for w in (20, 21)))  # excursions: a wrist leaves its resting spot by over 8 cm
+        if a.side_stats: out.append(((P[:, :, 20, 0] + P[:, :, 21, 0]) / 2 - P[:, :, 0, 0]).mean(1))  # wrist midpoint to the person's left of the pelvis, m
     return torch.stack(out, 1)
 LEVELS = ("very low", "low", "average", "high", "very high")
 def sentence_of(z):  # z-scored statistics (one row) -> one plain sentence, five levels per statistic (cuts at -1.5, -0.5, 0.5, 1.5 std)
@@ -367,11 +375,13 @@ if a.dial_loss or a.dial_source == "clip":
         for i, r in enumerate(rows):
             if r["participant"] in per: TGT[i] = torch.from_numpy((per[r["participant"]] - TMU) / TSD).to(dev).float()
         print("dial loss targets: %d people, " % len(per) + ", ".join("%s %.3f +- %.3f" % (n, TMU[i], TSD[i]) for i, n in enumerate(STAT_NAMES)), flush=True)
-def dial_loss_of(x0, b, c, given=None):  # z-scored stat error of the clean prediction, on clips whose dials were given (not dropped) and whose person has targets
+def dial_loss_of(x0, b, c, given=None, pairs=False):  # z-scored stat error of the clean prediction, on clips whose dials were given (not dropped) and whose person has targets
     tgt = TGT[np.sort(b)]; ok = (c[CK].abs().sum(1) > 0) & ~torch.isnan(tgt[:, :NS]).any(1)
+    if pairs: zp = ((stats_of(x0) - torch.from_numpy(TMU).to(dev).float()) / torch.from_numpy(TSD).to(dev).float()).view(-1, 2, NS).mean(1); tgt = tgt[0::2]; ok = ok[0::2]  # rows 2k and 2k+1 are one clip under two noises
     if ok.sum() == 0: return x0.sum() * 0
-    z = (stats_of(x0[ok]) - torch.from_numpy(TMU).to(dev).float()) / torch.from_numpy(TSD).to(dev).float()
+    z = zp[ok] if pairs else (stats_of(x0[ok]) - torch.from_numpy(TMU).to(dev).float()) / torch.from_numpy(TSD).to(dev).float()
     e = (z - tgt[ok, :NS])[:, :a.dial_nstats or None] ** 2
+    if a.pose_weight != 1: e = e * torch.tensor([a.pose_weight if n in POSE_NAMES + ["hand_side"] else 1.0 for n in STAT_NAMES], device=dev)[:e.shape[1]]
     loss = e.mean() if given is None else (e * given[ok, :e.shape[1]]).sum() / given[ok, :e.shape[1]].sum().clamp_min(1)  # only the dials the sample was given
     if a.emo_loss:  # the generated motion read as emotion through the ridge, against the clip's own valence and arousal where known
         te = tgt[ok, NS:]; has = ~torch.isnan(te).any(1)
@@ -405,9 +415,11 @@ def sample(conds, B, guidance):
 
 def short_sample(conds, B, steps):  # a few DDIM steps from noise with gradients kept, the clean prediction of the last step, like sample() with --final x0
     sched = ddim; sched.set_timesteps(steps); z = torch.randn((B, T, NF), device=dev) * sched.init_noise_sigma
+    if a.dial_pairs: den.eval()  # dropout off, as when sampling: the starting noise has to be the only thing that makes a pair differ
     for t in sched.timesteps.to(dev):
         e = den(sample=z, timestep=t, con_hidden=conds[0], emo_hidden=conds[1], sty_hidden=conds[2], lengths=[T] * B, **kw(conds))[0]
         out = sched.step(e, t, z, eta=model.eta if a.eta < 0 else a.eta); z = out.prev_sample
+    if a.dial_pairs: den.train()
     return out.pred_original_sample
 
 def head_metrics(g, r):  # per-chunk numpy (300,55,3): body joint error, head speed correlation
@@ -472,6 +484,10 @@ if a.resume:
     sd_ = {k: v for k, v in ck["denoiser"].items() if k != "pe"}
     cur = den.state_dict(); sd_ = {k: v for k, v in sd_.items() if k not in cur or cur[k].shape == v.shape}  # a parts model resumed from the full body drops its in/out layers
     if a.cross_attn and not ck["args"].get("cross_attn"): sd_ = {k.replace(".norm2.", ".norm3."): v for k, v in sd_.items()}  # encoder FFN norm is the decoder's norm3; cross-attention starts fresh
+    old = [n for n in DIAL_NAMES if not any(n in names and not ck["args"].get(flag) for flag, names in NEW_BY_FLAG.items())]
+    if "dials.weight" in ck["denoiser"] and "dials.weight" not in sd_ and ck["denoiser"]["dials.weight"].shape[1] == len(old) and a.dial_source == "clip":  # dials were added: keep the columns of the ones the checkpoint knows, the new ones start at zero
+        w = torch.zeros_like(cur["dials.weight"]); w[:, [DIAL_NAMES.index(n) for n in old]] = ck["denoiser"]["dials.weight"].to(w); sd_["dials.weight"] = w; sd_["dials.bias"] = ck["denoiser"]["dials.bias"]
+        print("resume: dial columns kept for", len(old), "dials, new:", [n for n in DIAL_NAMES if n not in old], flush=True)
     miss = den.load_state_dict(sd_, strict=False).missing_keys
     if miss: print("resume: new modules", sorted({k.split(".")[0] for k in miss}), flush=True)
 ema = copy.deepcopy(den) if a.ema else None
@@ -479,7 +495,7 @@ log = open(out / "log.jsonl", "a")
 print("before:", json.dumps(evaluate()), flush=True)
 step = 0
 for epoch in range(start, a.epochs):
-    t0 = time.time(); perm = np.random.permutation(tr_idx); agg = dict(rec=0.0, kl=0.0, diff=0.0, dial=0.0, pen=0.0, pen_real=0.0, n=0)
+    t0 = time.time(); perm = np.random.permutation(tr_idx); agg = dict(rec=0.0, kl=0.0, diff=0.0, dial=0.0, pen=0.0, pen_real=0.0, div=0.0, n=0)
     for i in range(0, len(perm) - a.batch + 1, a.batch):
         b = perm[i:i + a.batch]; f = feats_of(b); B = len(b)
         if a.raw:
@@ -498,9 +514,15 @@ for epoch in range(start, a.epochs):
             loss = diff
             if a.dial_loss:
                 if a.dial_steps:
-                    b8 = np.sort(b)[:a.dial_batch]; c8 = conds_of(b8, 0.0, a.dial_noise); given = None
+                    b8 = np.sort(b)[:a.dial_batch]
+                    if a.dial_pairs: b8 = np.repeat(b8[:a.dial_batch // 2], 2)
+                    c8 = conds_of(b8, 0.0, a.dial_noise); given = None
+                    if a.dial_pairs and a.style_code: c8[9] = c8[9] * (torch.rand((len(b8) // 2, 1), device=dev) >= a.code_drop).float().repeat_interleave(2, 0)  # half the pairs without the style code, as the personas are sampled
                     if a.dial_drop: given = (torch.rand_like(c8[4]) >= a.dial_drop).float(); given[:, 0] = 1; c8[4] = c8[4] * given  # one dial always stays so the clip counts as given
-                    x8 = short_sample(c8, len(b8), a.dial_steps); dl = dial_loss_of(x8, b8, c8, given)
+                    x8 = short_sample(c8, len(b8), a.dial_steps); dl = dial_loss_of(x8, b8, c8, given, a.dial_pairs)
+                    if a.div_loss:
+                        mv = x8[..., UPF] - x8[..., UPF].mean(1, keepdim=True); dv = (F.cosine_similarity(mv[0::2].flatten(1), mv[1::2].flatten(1), dim=1) ** 2).mean()
+                        loss = loss + a.div_loss * dv; agg["div"] += dv.item()
                     if a.pen_loss:
                         pl = pen_of(x8); loss = loss + a.pen_loss * pl; agg["pen"] += pl.item()
                         with torch.no_grad(): agg["pen_real"] += pen_of(feats_of(b8)).item()
@@ -531,7 +553,7 @@ for epoch in range(start, a.epochs):
         agg["rec"] += rec.item(); agg["kl"] += kl.item(); agg["diff"] += diff.item(); agg["n"] += 1; step += 1
         if step % 100 == 0: print(f"ep {epoch} step {step} rec {rec.item():.5f} kl {kl.item():.3f} diff {diff.item():.4f} {time.time() - t0:.0f}s", flush=True)
         if a.max_steps and step >= a.max_steps: print(f"{a.max_steps} steps in {time.time() - t0:.1f}s, {len(tr_idx) // a.batch} steps per epoch", flush=True); sys.exit()
-    ev = evaluate(); rec_ = {k: agg[k] / max(agg["n"], 1) for k in ("rec", "kl", "diff", "dial", "pen", "pen_real")}
+    ev = evaluate(); rec_ = {k: agg[k] / max(agg["n"], 1) for k in ("rec", "kl", "diff", "dial", "pen", "pen_real", "div")}
     line = dict(epoch=epoch, time_s=round(time.time() - t0), train=rec_, test=ev); log.write(json.dumps(line) + "\n"); log.flush()
     print(json.dumps(line), flush=True)
     save(out / "last.pt", epoch)

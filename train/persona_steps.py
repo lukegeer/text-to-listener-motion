@@ -2,12 +2,20 @@
 """Render the hand-written personas with a saved text encoder at a chosen number of sampling steps, no training. Same 16 held-out clips
 and seed as text_dials.py, npz per clip under AMUSE_OUT/{real,persona<k>}/. Runs on the GPU machine from hf/amuse-lpdm in the amuse env.
     AMUSE_CKPT=<ckpt> AMUSE_OUT=<dir> AMUSE_TEXT=<text_dials.pt> AMUSE_EXTRA="<trainer flags> --steps 16" AMUSE_GUIDANCE=1 AMUSE_PERSONAS=0,4 python persona_steps.py
-AMUSE_SWAP=1 also renders persona<k>_swap, the same noise and dials with the next clip's audio. AMUSE_RESID=1.0 gives every clip the written dials plus a real within-person residual (times that scale), so the clips of one persona differ. AMUSE_KEEP=1.0 zeroes the written dials under that size (left to the model)."""
+Without AMUSE_TEXT the personas are five hand-set dial vectors (DP). AMUSE_SWAP=1 also renders persona<k>_swap, the same noise and dials with the next clip's audio. AMUSE_RESID=1.0 gives every clip the written dials plus a real within-person residual (times that scale), so the clips of one persona differ. AMUSE_KEEP=1.0 zeroes the written dials under that size (left to the model)."""
 import os
 from pathlib import Path
 TD = open(Path(__file__).resolve().parent / "text_dials.py").read()  # not "src", the head below rebinds that name
 exec(compile(TD.split("enc = Enc().to(dev)")[0], "text_dials_head", "exec"))  # data, phrasings, the Enc class
-enc = Enc().to(dev); enc.load_state_dict(torch.load(os.environ["AMUSE_TEXT"], map_location=dev)["enc"]); enc.eval()
+TEXT = os.environ.get("AMUSE_TEXT")  # unset: the personas are the hand-set dial vectors DP below, no text encoder needed (a check on a model whose encoder is not trained yet)
+if TEXT: enc = Enc().to(dev); enc.load_state_dict(torch.load(TEXT, map_location=dev)["enc"]); enc.eval()
+DP = [dict(hands_together=2, hand_height=-1, still=1.5, head_pitch=1), dict(hands_together=-1.5, openness=1.5, hand_height=1.5, arms_speed=1.5, hands_speed=1.5, reach=1.5, hand_excursions=1.5, still=-1.5),
+      dict(hand_side=-2, lean=1.5), dict(hand_side=2, lean=-1.5), dict(hand_excursions=2, touch_events=1.5, still=-1.5, hands_jitter=-1)]  # calm clasped low, open lively high, hands right leaning forward, hands left leaning back, fidgety
+def dial_vec(k):
+    d = np.zeros(len(DIAL_NAMES), np.float32)
+    for n, v in DP[k].items():
+        if n in DIAL_NAMES: d[DIAL_NAMES.index(n)] = v
+    return d
 exec(compile("def zstats" + TD.split("def zstats")[1].split("by_p = {}")[0], "text_dials_gen", "exec"))  # zstats, gen
 tail = TD.split("# hand-written personas")[1]
 PERSONAS = eval("[" + tail.split("PERSONAS = [")[1].split("]\n")[0] + "]")
@@ -27,7 +35,7 @@ if RES:
     if os.environ.get("AMUSE_RESID_OWN"): POOL = None  # check: the 16 clips' own dials recentered on the written ones
 with torch.no_grad():
     for k in [int(x) for x in os.environ.get("AMUSE_PERSONAS", "0,4").split(",")]:
-        d = enc([PERSONAS[k]]).cpu().numpy()[0]; d = d * (np.abs(d) >= float(os.environ.get("AMUSE_KEEP", 0)))
+        d = enc([PERSONAS[k]]).cpu().numpy()[0] if TEXT else dial_vec(k); d = d * (np.abs(d) >= float(os.environ.get("AMUSE_KEEP", 0)))
         d = d[None]
         if RES:  # a person is a spread of clips: each clip gets the written dials plus how one real training clip differs from its own person's mean, scaled
             own = CLIPZ[np.sort(idx)].cpu().numpy()
