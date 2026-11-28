@@ -53,6 +53,8 @@ ap.add_argument("--save-every", type=int, default=10, help="save an epochNNN.pt 
 ap.add_argument("--parts", default="all", choices=["all", "head", "upper", "lower"], help="which joints the diffuser models (EMAGE-style split): head = neck and head; upper = spine, arms and hands; lower = root, hips and legs; all = every joint plus the root translation")
 ap.add_argument("--still-weight", type=float, default=1, help="loss weight on frames whose target body speed is under 0.1 deg per frame (the listen_score stillness rule); 1 = off")
 ap.add_argument("--min-snr", type=float, default=0, help="min-SNR loss weighting: per-step weight min(SNR, gamma) for x0 prediction (eps: divided by SNR); 0 = plain")
+ap.add_argument("--head-plan", default="", help="streams: head first. Path of head_tokens.pt (head_tokens.py). Every stream gets the head's moves (neck and head, clip mean removed, 12 features per frame) as a per-frame input that is never dropped: in training the token reconstruction of the clip's own head, in sampling the tokens the head generator draws from the speaker audio and the dials given")
+ap.add_argument("--plan-real", action="store_true", help="with --head-plan: sample with the real clip's head tokens instead of generated ones, the check that the diffuser follows the plan")
 ap.add_argument("--coarse", type=float, default=0, help="wide: refine mode, the target low-passed below this Hz (posture, slow turns; what the backbone stands in for) is added to every frame token and never dropped, so the model only has to add the detail; 0 = off")
 ap.add_argument("--no-audio", action="store_true", help="zero the three AMUSE audio vectors, so the dials (and text, gate) are the only conditions")
 ap.add_argument("--dial-loss", type=float, default=0, help="wide, x0, persona: weight of the realized-dial loss, the head speed and nod-band pitch std of the clean prediction against the person's own values (z-scored across people), so the dial input is needed to lower the loss; 0 = off")
@@ -209,6 +211,7 @@ if a.arch == "wide":
             if a.text: s.text = nn.Linear(384, d)
             if a.persona: s.dials = nn.Linear(ND, d)
             if a.frame_audio: s.aud = nn.Sequential(nn.LayerNorm(768), nn.Linear(768, d))
+            if a.head_plan: s.hp = nn.Linear(12, d); nn.init.zeros_(s.hp.weight); nn.init.zeros_(s.hp.bias)
             if a.frame_audio: nn.init.zeros_(s.aud[1].weight); nn.init.zeros_(s.aud[1].bias)  # the audio starts at zero, so a checkpoint trained without it is unchanged at the start
             if a.coarse: s.crs = nn.Linear(nf, d)
             if s.both: s.person = nn.Embedding(N_PEOPLE + 1, d)  # person index 0 = unknown or dropped
@@ -232,7 +235,7 @@ if a.arch == "wide":
             if a.text: toks.append(s.text(text)[:, None])
             if a.still_gate: toks.append(s.gate(gate)[:, None])
             if a.style_code: toks.append(s.code(code)[:, None])
-            fr_tok = s.inp(sample) + (s.aud(frame_audio) if a.frame_audio else 0) + (s.crs(coarse) if a.coarse else 0)
+            fr_tok = s.inp(sample) + (s.aud(frame_audio) if a.frame_audio else 0) + (s.crs(coarse) if a.coarse else s.hp(coarse) if a.head_plan else 0)
             if a.cond_frames: fr_tok = fr_tok + torch.stack(toks, 0).sum(0)
             return toks, fr_tok
         def forward(s, **k):
@@ -247,7 +250,7 @@ if a.arch == "wide":
         def encode(s, f): return torch.cat([st.encode(f[..., c]) for st, c in zip(s.st, COLS)], -1)  # one style code per stream, side by side
         def forward(s, sample, coarse=None, code=None, **k):
             n, sc = s.st[0].np, a.style_code
-            xs = [st.embed(sample=sample[..., c], coarse=coarse[..., c] if a.coarse else None, code=code[:, i * sc:(i + 1) * sc] if sc else None, **k) for i, (st, c) in enumerate(zip(s.st, COLS))]
+            xs = [st.embed(sample=sample[..., c], coarse=coarse[..., c] if a.coarse else coarse if a.head_plan else None, code=code[:, i * sc:(i + 1) * sc] if sc else None, **k) for i, (st, c) in enumerate(zip(s.st, COLS))]
             xs = [torch.cat(toks + [fr], 1) + st.pe for st, (toks, fr) in zip(s.st, xs)]
             for l in range(len(s.st[0].enc.layers)):
                 fr = [x[:, n:].detach() for x in xs]
@@ -256,13 +259,19 @@ if a.arch == "wide":
     den = (PartDenoiser if a.streams else WideDenoiser)(a.width, a.layers).to(dev)
     print(f"wide denoiser: {sum(p.numel() for p in den.parameters()) / 1e6:.1f} M params", flush=True)
 for p in list(vae.parameters()) + list(den.parameters()): p.requires_grad = True
+if a.head_plan:  # the head vocabulary and the head token generator, frozen
+    assert a.streams and not a.coarse and a.dial_source == "clip"
+    exec(compile(open(Path(__file__).resolve().parent / "head_tokens.py").read().split("# ---- models ----")[1].split("# ---- data ----")[0], "head_tokens_models", "exec"))
+    hck = torch.load(a.head_plan, map_location=dev); PVQ, PGEN = VQ().to(dev).eval(), Gen().to(dev).eval(); PVQ.load_state_dict(hck["vq"]); PGEN.load_state_dict(hck["gen"]); PLAN_AUD = not hck.get("noaud")
+    for p in list(PVQ.parameters()) + list(PGEN.parameters()): p.requires_grad = False
+    print("head plan:", a.head_plan, "generator hears the speaker" if PLAN_AUD else "generator without audio", flush=True)
 
 # ---- data ----
 ft = Path(a.ft)
 rows = list(csv.DictReader(open(ft / "chunks.csv")))
 poses = np.load(ft / "chunks_poses.npy", mmap_mode="r")
 af = np.load(ft / "audio_feats.npz") if (ft / "audio_feats.npz").exists() else None  # the behavior windows have no partner audio
-FA = np.load(ft / "frame_audio.npy", mmap_mode="r") if a.frame_audio else None
+FA = np.load(ft / "frame_audio.npy", mmap_mode="r") if a.frame_audio or a.head_plan else None
 TX = np.load(ft / "text_feats.npy") if a.text and not a.dial_text else None
 kinds = set(a.kinds.split(","))
 ok = af["has_audio"] if af is not None else np.ones(len(rows), bool)
@@ -300,14 +309,17 @@ if a.still_gate:
     print("still gate classes:", np.bincount(GATE[tr_idx], minlength=3).tolist(), flush=True)
 def coarse_of(f):  # (B,T,NF) -> the part below a.coarse Hz along time, the posture and slow turns the backbone makes; the detail is what is left
     F_ = torch.fft.rfft(f, dim=1); F_[:, int(a.coarse * T / 30) + 1:] = 0; return torch.fft.irfft(F_, n=T, dim=1)
+@torch.no_grad()
+def plan_of(idx):  # the clip's own head moves as the head vocabulary says them, (B,T,12)
+    h = feats_of(idx)[..., HC]; return PVQ.decode(PVQ.ids_of(h - h.mean(1, keepdim=True)))
 def conds_of(idx, drop, noise=0.0):
     idx = np.sort(idx); c = [torch.from_numpy(af[k][idx]).to(dev)[:, None, :] if af is not None else torch.zeros(len(idx), 1, 256, device=dev) for k in ("con", "emo", "sty")]
     c.append(torch.tensor([PERSON.get(rows[i]["participant"], 0) for i in idx], device=dev))
     c.append(CLIPZ[idx] if a.dial_source == "clip" else torch.from_numpy(np.stack([DIALS.get(rows[i]["participant"], np.zeros(6, np.float32)) for i in idx])).to(dev))
-    c.append(torch.from_numpy(np.ascontiguousarray(FA[idx])).to(dev).float() if a.frame_audio else torch.zeros(len(idx), 1, 1, device=dev))
+    c.append(torch.from_numpy(np.ascontiguousarray(FA[idx])).to(dev).float() if a.frame_audio else torch.from_numpy(FA[idx].astype(np.float32).reshape(len(idx), NT, HOP, 768).mean(2)).to(dev) if a.head_plan and PLAN_AUD and drop == 0 else torch.zeros(len(idx), 1, 1, device=dev))  # with --head-plan, when sampling: the speaker audio at the token rate, for the head generator
     c.append(TXZ[idx] if a.dial_text else torch.from_numpy(TX[idx]).to(dev) if a.text else torch.zeros(len(idx), 1, device=dev))
     c.append(torch.from_numpy(GATE[idx]).to(dev))
-    c.append(coarse_of(feats_of(idx)) if a.coarse else torch.zeros(len(idx), 1, 1, device=dev))  # never dropped
+    c.append(coarse_of(feats_of(idx)) if a.coarse else plan_of(idx) if a.head_plan else torch.zeros(len(idx), 1, 1, device=dev))  # never dropped
     c.append(den.encode(feats_of(idx)) * (0.0 if a.code_zero else 1.0) if a.style_code else torch.zeros(len(idx), 1, device=dev))  # the clip's own style code
     if a.no_audio: c[:3] = [torch.zeros_like(x) for x in c[:3]]
     if noise > 0: c[4] = c[4] + noise * torch.randn_like(c[4]) * (c[4].abs().sum(1, keepdim=True) > 0)  # people without dials stay at zero
@@ -482,6 +494,7 @@ def den_at(t):  # the denoiser for this sampling timestep: with --early, a secon
 def sample(conds, B, guidance):
     sched = ddim; sched.set_timesteps(a.steps or model.num_inference_timesteps)
     z = torch.randn((B, T, NF) if a.raw else (B, S, D), device=dev) * sched.init_noise_sigma
+    if a.head_plan and not a.plan_real: conds = list(conds); conds[8] = PVQ.decode(gen_tokens(PGEN, conds[5] if PLAN_AUD else torch.zeros(B, NT, 768, device=dev), conds[4]))  # head first: the head generator draws this clip's head moves from the audio and the dials
     zero = [torch.zeros_like(c) for c in conds]; zero[7] = torch.full_like(conds[7], 3); zero[8] = conds[8]  # the unconditioned gate is "unknown", not the busiest class
     if a.audio_guidance: zero = [torch.zeros_like(c) if i in (0, 1, 2, 5) else c for i, c in enumerate(conds)]; guidance = a.audio_guidance
     ts = sched.timesteps.to(dev)

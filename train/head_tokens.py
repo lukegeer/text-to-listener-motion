@@ -13,17 +13,10 @@ src = open(Path(__file__).resolve().parent / "listen_score.py").read().split("id
 exec(compile(src, "listen_score_head", "exec"))
 assert a.dial_source == "clip" and a.parts == "all"
 torch.set_grad_enabled(True); torch.manual_seed(0); np.random.seed(0)
+# the trainer executes the models section for --head-plan; it needs T, ND, dev and torch from the trainer head
+# ---- models ----
+import math
 HC = [6 * j + k for j in (12, 15) for k in range(6)]; K, HOP = 512, 5; NT = T // HOP  # neck and head columns, vocabulary, frames per token, tokens per clip
-allidx = np.sort(np.concatenate([tr_idx, te_idx])); HEAD = torch.zeros(len(rows), T, 12)
-with torch.no_grad():
-    for i in range(0, len(allidx), 200): HEAD[allidx[i:i + 200]] = feats_of(allidx[i:i + 200])[..., HC].cpu()
-HMEAN = HEAD.mean(1, keepdim=True); HEAD = HEAD - HMEAN  # the moves; the mean pose is posture, the diffuser's job
-FA = np.load(ft / "frame_audio.npy", mmap_mode="r"); AUD = np.zeros((len(rows), NT, 768), np.float16)
-for i in range(0, len(allidx), 256): b = allidx[i:i + 256]; AUD[b] = FA[b].astype(np.float32).reshape(len(b), NT, HOP, 768).mean(2)  # the speaker's audio at the token rate
-print("head moves std %.3f, clips %d train %d test" % (HEAD[tr_idx].std().item(), len(tr_idx), len(te_idx)), flush=True)
-def pitch_of(h, mean):  # (B,T,12) moves and (B,1,12) mean pose, normalized -> (B,T) head pitch in degrees (neck plus head, as pitch_plot.py)
-    f = (h + mean) * SD[HC].to(h) + MU[HC].to(h); aa = p3d.matrix_to_axis_angle(p3d.rotation_6d_to_matrix(f.reshape(*f.shape[:2], 2, 6))); return torch.rad2deg(aa[..., 0, 0] + aa[..., 1, 0])
-
 class VQ(nn.Module):
     def __init__(s, d=256, c=64):
         super().__init__(); g = nn.GELU
@@ -47,7 +40,6 @@ class Gen(nn.Module):
         super().__init__(); s.tok = nn.Embedding(K + 1, d); s.pos = nn.Parameter(torch.randn(1, NT + 1, d) * 0.02); s.aud = nn.Sequential(nn.LayerNorm(768), nn.Linear(768, d)); s.dial = nn.Linear(ND, d)
         s.enc = nn.TransformerEncoder(nn.TransformerEncoderLayer(d, 8, 4 * d, 0.1, "gelu", batch_first=True, norm_first=True), L); s.out = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, K))
     def forward(s, ids, aud, dials): return s.out(s.enc(torch.cat([s.dial(dials)[:, None], s.tok(ids) + s.aud(aud)], 1) + s.pos)[:, 1:])  # ids: K means not chosen yet
-def aud_of(idx): return torch.from_numpy(AUD[idx]).to(dev).float()
 
 @torch.no_grad()
 def gen_tokens(gen, aud, dials, steps=12, w=float(os.environ.get("HEAD_W", 2))):  # fill the 60 tokens over a few steps: sample every open slot, keep the most confident ones, reopen the rest; dial guidance w
@@ -62,6 +54,19 @@ def gen_tokens(gen, aud, dials, steps=12, w=float(os.environ.get("HEAD_W", 2))):
         ids = torch.where(conf <= conf.sort(1).values[:, n - 1:n], torch.full_like(smp, K), smp)
     return smp
 
+# ---- data ----
+allidx = np.sort(np.concatenate([tr_idx, te_idx])); HEAD = torch.zeros(len(rows), T, 12)
+with torch.no_grad():
+    for i in range(0, len(allidx), 200): HEAD[allidx[i:i + 200]] = feats_of(allidx[i:i + 200])[..., HC].cpu()
+HMEAN = HEAD.mean(1, keepdim=True); HEAD = HEAD - HMEAN  # the moves; the mean pose is posture, the diffuser's job
+FA = np.load(ft / "frame_audio.npy", mmap_mode="r"); AUD = np.zeros((len(rows), NT, 768), np.float16)
+for i in range(0, len(allidx), 256): b = allidx[i:i + 256]; AUD[b] = FA[b].astype(np.float32).reshape(len(b), NT, HOP, 768).mean(2)  # the speaker's audio at the token rate
+print("head moves std %.3f, clips %d train %d test" % (HEAD[tr_idx].std().item(), len(tr_idx), len(te_idx)), flush=True)
+def pitch_of(h, mean):  # (B,T,12) moves and (B,1,12) mean pose, normalized -> (B,T) head pitch in degrees (neck plus head, as pitch_plot.py)
+    f = (h + mean) * SD[HC].to(h) + MU[HC].to(h); aa = p3d.matrix_to_axis_angle(p3d.rotation_6d_to_matrix(f.reshape(*f.shape[:2], 2, 6))); return torch.rad2deg(aa[..., 0, 0] + aa[..., 1, 0])
+
+# ---- train ----
+def aud_of(idx): return torch.from_numpy(AUD[idx]).to(dev).float() * (0.0 if os.environ.get("HEAD_NOAUD") else 1.0)  # HEAD_NOAUD=1: a generator that never hears the speaker
 if __name__ == "__main__":
     tr, te = torch.from_numpy(tr_idx), torch.from_numpy(te_idx)
     # ---- stage 1: the vocabulary ----
@@ -98,7 +103,7 @@ if __name__ == "__main__":
             if v < best: best, best_sd, since = v, {k: t.clone() for k, t in gen.state_dict().items()}, 0
             else: since += 1
             if since >= 6: break
-    gen.load_state_dict(best_sd); gen.eval(); torch.save(dict(vq=vq.state_dict(), gen=gen.state_dict(), K=K, HOP=HOP), OUT / "head_tokens.pt")
+    gen.load_state_dict(best_sd); gen.eval(); torch.save(dict(vq=vq.state_dict(), gen=gen.state_dict(), K=K, HOP=HOP, noaud=bool(os.environ.get("HEAD_NOAUD"))), OUT / "head_tokens.pt")
     # ---- the check ----
     with torch.no_grad():
         ev = te[::max(1, len(te) // 256)][:256].sort().values; m = HMEAN[ev].to(dev); real = pitch_of(HEAD[ev].to(dev), m)
