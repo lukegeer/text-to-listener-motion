@@ -94,6 +94,7 @@ ap.add_argument("--dial-noise", type=float, default=0, help="with --dial-loss: s
 ap.add_argument("--streams", action="store_true", help="wide, full body: three streams in one denoiser (head with jaw and eyes; torso with arms and hands; legs with the root), each with its own input, transformer, output, condition and dial layers on its own feature columns. Before every layer a stream adds a small MLP of the other two streams' frame tokens, read without gradient, so a part's loss updates only its own stream. Resumed from a whole-body checkpoint, every stream starts as a copy of it")
 ap.add_argument("--energy-loss", type=float, default=0, help="x0, full body: weight of the motion-energy floor (STEER, arXiv 2607.23840). Per region (neck and head; torso, arms and hands; legs) the energy is the root-mean-square frame-to-frame change of the clean prediction, here of its 5-frame average so frame-level shaking does not count as movement. The loss is charged only where the prediction moves less than 0.9 of its target clip, at every noise level as in the paper, or with --energy-snr c faded out at the noisy steps (weight min(SNR,c)/c), where the right prediction is the still mean")
 ap.add_argument("--flow", action="store_true", help="x0, raw: flow matching (rectified flow) instead of diffusion. The noised input is the straight line from the clip (timestep 0) to the noise (timestep 1000), the training timesteps are 1000 times a logit-normal draw (most of the training at the middle noise levels), and sampling is Euler steps along the line. The network still outputs the clean clip, which on a straight line is the velocity up to a known factor, so the loss weights (--min-snr, --snr-floor, with the line's own signal-to-noise ratio), the losses on the clean prediction and a diffusion checkpoint as the start all carry over")
+ap.add_argument("--spec-loss", type=float, default=0, help="x0, full body: weight of the spectrum loss. Per region the Fourier amplitude of the pose itself (not its speed) at 0.1 to 6 Hz, clip mean removed, and the clean prediction is charged for the distance of its log amplitudes from the target clip's (L1). A loss on speed counts a 3 degree wiggle at 2 Hz as more movement than a 20 degree tilt over a second; this one compares frequency by frequency, so it charges too much fast motion and too little slow motion alike")
 ap.add_argument("--burst-loss", type=float, default=0, help="x0, full body: weight of the burst loss. Per region the motion energy is taken in every half-second window of the clip, the windows are sorted from busiest to stillest, and the clean prediction's sorted list is charged for its distance from the target clip's (L1). So a clip has to be still for as long, and busy for as long and as strongly, as its target, at any times it likes. The energy floor alone was met by a steady 1.3 Hz bob of 5 to 12 degrees for the whole clip, where real head movement is a few bursts between still stretches")
 ap.add_argument("--energy-cap", type=float, default=0, help="with --energy-loss: also charge a region for moving more than this multiple of its target clip (1.1 = a band from 0.9 to 1.1); 0 = floor only. The floor alone at every noise level overshot: head and body 1.2 times real speed, nods in 58 of 96 chunks where real has 28, still frames 0.06 where real has 0.22")
 ap.add_argument("--energy-snr", type=float, default=0, help="with --energy-loss: fade the energy floor out at the noisy steps, weight min(SNR,c)/c; 0 = every noise level counts the same. With c = 5 the floor was already met in training (loss 0.00003 beside a diffusion loss of 0.05) and did nothing")
@@ -337,6 +338,9 @@ ECOLS = [[6 * JOINTS.index(j) + k for j in js if j in JOINTS for k in range(6)] 
 def energy_of(x):  # (B,T,NF) normalized features -> (B,3) motion energy per region: neck and head, torso with arms and hands, legs
     v = F.avg_pool1d(x.transpose(1, 2), 5, 1).diff(dim=2)
     return torch.stack([(v[:, c].pow(2).mean((1, 2)) + 1e-8).sqrt() for c in ECOLS], 1)
+def spectrum_of(x):  # (B,T,NF) normalized features -> (B,3,60) log Fourier amplitude per region at 0.1 to 6 Hz (300 frames at 30 fps, bins 1 to 60)
+    X = torch.fft.rfft((x - x.mean(1, keepdim=True)).float(), dim=1, norm="ortho").abs().pow(2)[:, 1:61]
+    return torch.stack([(X[..., c].mean(-1) + 1e-6).sqrt().log() for c in ECOLS], 1)
 def bursts_of(x):  # (B,T,NF) normalized features -> (B,3,windows) motion energy of every half-second window per region, sorted from busiest to stillest
     v = F.avg_pool1d(x.transpose(1, 2), 5, 1).diff(dim=2).pow(2)
     return torch.stack([(F.avg_pool1d(v[:, c].mean(1, keepdim=True), 15, 1)[:, 0] + 1e-6).sqrt() for c in ECOLS], 1).sort(-1, descending=True).values
@@ -592,7 +596,7 @@ log = open(out / "log.jsonl", "a")
 print("before:", json.dumps(evaluate()), flush=True)
 step = 0
 for epoch in range(start, a.epochs):
-    t0 = time.time(); perm = np.random.permutation(tr_idx); agg = dict(rec=0.0, kl=0.0, diff=0.0, dial=0.0, pen=0.0, pen_real=0.0, div=0.0, wob=0.0, wob_real=0.0, energy=0.0, burst=0.0, gn=0.0, gn_max=0.0, n=0)
+    t0 = time.time(); perm = np.random.permutation(tr_idx); agg = dict(rec=0.0, kl=0.0, diff=0.0, dial=0.0, pen=0.0, pen_real=0.0, div=0.0, wob=0.0, wob_real=0.0, energy=0.0, burst=0.0, spec=0.0, gn=0.0, gn_max=0.0, n=0)
     for i in range(0, len(perm) - a.batch + 1, a.batch):
         b = perm[i:i + a.batch]; f = feats_of(b); B = len(b)
         if a.raw:
@@ -619,6 +623,9 @@ for epoch in range(start, a.epochs):
             if a.burst_loss:
                 assert a.pred == "x0" and a.parts == "all"; bl = (bursts_of(pred) - bursts_of(f)).abs().mean(-1).sum(1).mean(); loss = loss + a.burst_loss * bl; agg["burst"] += bl.item()
                 if step == 0: print("burst loss", round(bl.item(), 4), "diff", round(diff.item(), 4), flush=True)
+            if a.spec_loss:
+                assert a.pred == "x0" and a.parts == "all" and f.shape[1] == 300; sr, sg = spectrum_of(f), spectrum_of(pred); sl = (sg - sr).abs().mean(-1).sum(1).mean(); loss = loss + a.spec_loss * sl; agg["spec"] += sl.item()
+                if step == 0: print("spectrum, head log amplitude at 0.5, 1, 2, 4 Hz: real", [round(v, 2) for v in sr[:, 0, [4, 9, 19, 39]].mean(0).tolist()], "predicted", [round(v, 2) for v in sg[:, 0, [4, 9, 19, 39]].mean(0).tolist()], "loss", round(sl.item(), 4), "diff", round(diff.item(), 4), flush=True)
             if a.dial_loss:
                 if a.dial_steps:
                     b8 = np.sort(b)[:a.dial_batch]
@@ -667,7 +674,7 @@ for epoch in range(start, a.epochs):
         agg["rec"] += rec.item(); agg["kl"] += kl.item(); agg["diff"] += diff.item(); agg["n"] += 1; step += 1
         if step % 100 == 0: print(f"ep {epoch} step {step} rec {rec.item():.5f} kl {kl.item():.3f} diff {diff.item():.4f} {time.time() - t0:.0f}s", flush=True)
         if a.max_steps and step >= a.max_steps: print(f"{a.max_steps} steps in {time.time() - t0:.1f}s, {len(tr_idx) // a.batch} steps per epoch", flush=True); sys.exit()
-    ev = evaluate(); rec_ = {k: agg[k] / max(agg["n"], 1) for k in ("rec", "kl", "diff", "dial", "pen", "pen_real", "div", "wob", "wob_real", "energy", "burst", "gn")}; rec_["gn_max"] = agg["gn_max"]
+    ev = evaluate(); rec_ = {k: agg[k] / max(agg["n"], 1) for k in ("rec", "kl", "diff", "dial", "pen", "pen_real", "div", "wob", "wob_real", "energy", "burst", "spec", "gn")}; rec_["gn_max"] = agg["gn_max"]
     line = dict(epoch=epoch, time_s=round(time.time() - t0), train=rec_, test=ev); log.write(json.dumps(line) + "\n"); log.flush()
     print(json.dumps(line), flush=True)
     save(out / "last.pt", epoch)
