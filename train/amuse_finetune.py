@@ -93,6 +93,7 @@ ap.add_argument("--audio-guidance", type=float, default=0, help="sampling: guida
 ap.add_argument("--dial-noise", type=float, default=0, help="with --dial-loss: std of Gaussian noise added to the z-scored dial inputs during training (the targets stay the person's own), so the dial vector cannot serve as a person id; 0 = off")
 ap.add_argument("--streams", action="store_true", help="wide, full body: three streams in one denoiser (head with jaw and eyes; torso with arms and hands; legs with the root), each with its own input, transformer, output, condition and dial layers on its own feature columns. Before every layer a stream adds a small MLP of the other two streams' frame tokens, read without gradient, so a part's loss updates only its own stream. Resumed from a whole-body checkpoint, every stream starts as a copy of it")
 ap.add_argument("--energy-loss", type=float, default=0, help="x0, full body: weight of the motion-energy floor (STEER, arXiv 2607.23840). Per region (neck and head; torso, arms and hands; legs) the energy is the root-mean-square frame-to-frame change of the clean prediction, here of its 5-frame average so frame-level shaking does not count as movement. The loss is charged only where the prediction moves less than 0.9 of its target clip, at every noise level as in the paper, or with --energy-snr c faded out at the noisy steps (weight min(SNR,c)/c), where the right prediction is the still mean")
+ap.add_argument("--flow", action="store_true", help="x0, raw: flow matching (rectified flow) instead of diffusion. The noised input is the straight line from the clip (timestep 0) to the noise (timestep 1000), the training timesteps are 1000 times a logit-normal draw (most of the training at the middle noise levels), and sampling is Euler steps along the line. The network still outputs the clean clip, which on a straight line is the velocity up to a known factor, so the loss weights (--min-snr, --snr-floor, with the line's own signal-to-noise ratio), the losses on the clean prediction and a diffusion checkpoint as the start all carry over")
 ap.add_argument("--burst-loss", type=float, default=0, help="x0, full body: weight of the burst loss. Per region the motion energy is taken in every half-second window of the clip, the windows are sorted from busiest to stillest, and the clean prediction's sorted list is charged for its distance from the target clip's (L1). So a clip has to be still for as long, and busy for as long and as strongly, as its target, at any times it likes. The energy floor alone was met by a steady 1.3 Hz bob of 5 to 12 degrees for the whole clip, where real head movement is a few bursts between still stretches")
 ap.add_argument("--energy-cap", type=float, default=0, help="with --energy-loss: also charge a region for moving more than this multiple of its target clip (1.1 = a band from 0.9 to 1.1); 0 = floor only. The floor alone at every noise level overshot: head and body 1.2 times real speed, nods in 58 of 96 chunks where real has 28, still frames 0.06 where real has 0.22")
 ap.add_argument("--energy-snr", type=float, default=0, help="with --energy-loss: fade the energy floor out at the noisy steps, weight min(SNR,c)/c; 0 = every noise level counts the same. With c = 5 the floor was already met in training (loss 0.00003 beside a diffusion loss of 0.05) and did nothing")
@@ -150,6 +151,14 @@ sc = model.ldm_cfg["scheduler"]
 ddim = diffusers.DDIMScheduler(num_train_timesteps=sc["num_train_timesteps"], beta_start=sc["beta_start"], beta_end=sc["beta_end"], beta_schedule=sc["beta_schedule"],
                                set_alpha_to_one=sc["set_alpha_to_one"], steps_offset=sc["steps_offset"], prediction_type=PT)
 def target_of(f, noise): return noise if a.pred == "eps" else f
+assert not a.flow or (a.pred == "x0" and a.raw and not a.early and not a.dial_steps)
+def draw_t(B): return (torch.sigmoid(torch.randn(B, device=dev)) * 1000).clamp(1, 999) if a.flow else torch.randint(0, nsc["num_train_timesteps"], (B,), device=dev)  # training timesteps
+def noised(f, noise, t):  # the denoiser's input at timestep t: diffusion's variance-preserving mix, or with --flow the straight line from the clip to the noise
+    if not a.flow: return train_sched.add_noise(f, noise, t)
+    w = (t / 1000)[:, None, None]; return (1 - w) * f + w * noise
+def snr_of(t):  # signal-to-noise ratio of the noised input at timestep t
+    if a.flow: return ((1000 - t) / t) ** 2
+    ac = train_sched.alphas_cumprod.to(dev)[t]; return ac / (1 - ac)
 LAM_KL = model.ldm_cfg["losses"]["LAMBDA_KL"]
 T, D = a.frames, 128
 
@@ -471,11 +480,13 @@ def sample(conds, B, guidance):
     zero = [torch.zeros_like(c) for c in conds]; zero[7] = torch.full_like(conds[7], 3); zero[8] = conds[8]  # the unconditioned gate is "unknown", not the busiest class
     if a.audio_guidance: zero = [torch.zeros_like(c) if i in (0, 1, 2, 5) else c for i, c in enumerate(conds)]; guidance = a.audio_guidance
     ts = sched.timesteps.to(dev)
+    if a.flow: ts = torch.linspace(999, 0, len(ts) + 1, device=dev)[:-1]
     for i, t in enumerate(ts):
         dn = den_at(t)
         e_c = dn(sample=z, timestep=t, con_hidden=conds[0], emo_hidden=conds[1], sty_hidden=conds[2], lengths=[T] * B, **kw(conds))[0]
         e_u = dn(sample=z, timestep=t, con_hidden=zero[0], emo_hidden=zero[1], sty_hidden=zero[2], lengths=[T] * B, **kw(zero))[0]
-        out = sched.step(e_u + guidance * (e_c - e_u), t, z, eta=model.eta if a.eta < 0 else a.eta); z = out.prev_sample; x0f = out.pred_original_sample
+        if a.flow: x0f = e_u + guidance * (e_c - e_u); z = x0f + (ts[i + 1] / t if i + 1 < len(ts) else 0) * (z - x0f)  # an Euler step along the straight line: the noise share shrinks from this timestep's to the next one's
+        else: out = sched.step(e_u + guidance * (e_c - e_u), t, z, eta=model.eta if a.eta < 0 else a.eta); z = out.prev_sample; x0f = out.pred_original_sample
         if a.dial_guide and float(t) < a.dial_guide_t:  # dial guidance: each sample's own clean prediction is moved down the gradient of its own dial error (the z-scored statistics against the dials it was given), a Polyak step of size --dial-guide capped in size; nothing is trained, so every sample keeps the path its noise gave it
             with torch.enable_grad():
                 x0 = x0f.detach().requires_grad_(True)
@@ -487,7 +498,7 @@ def sample(conds, B, guidance):
                 g = torch.autograd.grad(L.sum(), x0)[0]
             d = a.dial_guide * (L / g.flatten(1).pow(2).sum(1).clamp_min(1e-12))[:, None, None] * g; d = torch.nan_to_num(d * (a.dial_guide_cap / d.flatten(1).pow(2).mean(1).sqrt().clamp_min(a.dial_guide_cap))[:, None, None])
             x0f = x0f - d
-            if i + 1 < len(ts): z = z - sched.alphas_cumprod.to(dev)[ts[i + 1]].sqrt() * d
+            if i + 1 < len(ts): z = z - ((1 - ts[i + 1] / 1000) if a.flow else sched.alphas_cumprod.to(dev)[ts[i + 1]].sqrt()) * d
         if a.early and a.early_smooth and float(t) >= a.early_t and i + 1 < len(ts) and float(ts[i + 1]) < a.early_t:  # the hand-over: the second model's clean prediction is low-passed inside the sample it passes on, so its fast shaking is gone before the loaded model's steps add their own detail
             x0 = out.pred_original_sample; X = torch.fft.rfft(x0, dim=1); X[:, int(a.early_smooth * T / 30) + 1:] = 0; z = z + sched.alphas_cumprod.to(dev)[ts[i + 1]].sqrt() * (torch.fft.irfft(X, n=T, dim=1) - x0)
     if a.pred == "x0" and a.final == "x0": z = x0f  # the clean prediction, not the last step's sample with its residual noise
@@ -516,12 +527,12 @@ def evaluate(n=256):
     for i in range(0, len(idx), a.batch):
         b = idx[i:i + a.batch]; f = feats_of(b); B = len(b)
         if a.raw:  # no VAE: diffusion loss on the poses, and generated samples against the real chunk for the first batches
-            noise = torch.randn_like(f); t = torch.randint(0, nsc["num_train_timesteps"], (B,), device=dev); c = conds_of(b, 0.0)
-            pred = den(sample=train_sched.add_noise(f, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B, **kw(c))[0]
+            noise = torch.randn_like(f); t = draw_t(B); c = conds_of(b, 0.0)
+            pred = den(sample=noised(f, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B, **kw(c))[0]
             m["diff"] += F.mse_loss(pred, target_of(f, noise)).item() * B
             if a.persona or a.dial_text:  # the same loss with every clip given another clip's dials (or sentence): equal to diff means they are ignored
                 c2 = list(c); c2[CK] = c[CK].roll(1, 0)
-                pred2 = den(sample=train_sched.add_noise(f, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B, **kw(c2))[0]
+                pred2 = den(sample=noised(f, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B, **kw(c2))[0]
                 m["diff_shuf"] += F.mse_loss(pred2, target_of(f, noise)).item() * B
                 if a.dial_loss: m["dial"] += dial_loss_of(pred, b, c).item() * B; m["dial_shuf"] += dial_loss_of(pred2, b, c).item() * B
             if i < 2 * a.batch:
@@ -584,8 +595,8 @@ for epoch in range(start, a.epochs):
     for i in range(0, len(perm) - a.batch + 1, a.batch):
         b = perm[i:i + a.batch]; f = feats_of(b); B = len(b)
         if a.raw:
-            noise = torch.randn_like(f); t = torch.randint(0, nsc["num_train_timesteps"], (B,), device=dev); c = conds_of(b, a.cond_drop, a.dial_noise)
-            pred = den(sample=train_sched.add_noise(f, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B, **kw(c))[0]
+            noise = torch.randn_like(f); t = draw_t(B); c = conds_of(b, a.cond_drop, a.dial_noise)
+            pred = den(sample=noised(f, noise, t), timestep=t, con_hidden=c[0], emo_hidden=c[1], sty_hidden=c[2], lengths=[T] * B, **kw(c))[0]
             assert pred.shape == f.shape, pred.shape
             if a.streams and a.max_steps and step == 0:  # smoke run: a loss on the head columns alone must reach no weight of the torso and legs streams
                 gs = torch.autograd.grad(pred[..., COLS[0]].pow(2).sum(), [q for st in den.st[1:] for q in st.parameters()], retain_graph=True, allow_unused=True)
@@ -596,13 +607,13 @@ for epoch in range(start, a.epochs):
                 if a.still_weight != 1: e = e * (1 + (a.still_weight - 1) * still_mask(b).float())
                 e = e.mean(1)
                 if a.min_snr > 0:
-                    snr = (train_sched.alphas_cumprod.to(dev)[t] / (1 - train_sched.alphas_cumprod.to(dev)[t])); e = e * snr.clamp(a.snr_floor or None, a.min_snr) / (snr if a.pred == "eps" else 1)
+                    snr = snr_of(t); e = e * snr.clamp(a.snr_floor or None, a.min_snr) / (snr if a.pred == "eps" else 1)
                 diff = e.mean()
             if a.vel_weight: diff = diff + a.vel_weight * F.mse_loss(pred[:, 1:] - pred[:, :-1], tgt[:, 1:] - tgt[:, :-1])
             loss = diff
             if a.energy_loss:
-                assert a.pred == "x0" and a.parts == "all"; ac = train_sched.alphas_cumprod.to(dev)[t]; er, eg = energy_of(f), energy_of(pred)
-                en = ((F.relu(0.9 * er - eg) + (F.relu(eg - a.energy_cap * er) if a.energy_cap else 0)).sum(1) * ((ac / (1 - ac)).clamp(max=a.energy_snr) / a.energy_snr if a.energy_snr else 1)).mean(); loss = loss + a.energy_loss * en; agg["energy"] += en.item()
+                assert a.pred == "x0" and a.parts == "all"; er, eg = energy_of(f), energy_of(pred)
+                en = ((F.relu(0.9 * er - eg) + (F.relu(eg - a.energy_cap * er) if a.energy_cap else 0)).sum(1) * (snr_of(t).clamp(max=a.energy_snr) / a.energy_snr if a.energy_snr else 1)).mean(); loss = loss + a.energy_loss * en; agg["energy"] += en.item()
                 if step == 0: print("energy per region (head, torso, legs): real", [round(v, 4) for v in er.mean(0).tolist()], "predicted", [round(v, 4) for v in eg.mean(0).tolist()], "loss", round(en.item(), 4), "diff", round(diff.item(), 4), flush=True)
             if a.burst_loss:
                 assert a.pred == "x0" and a.parts == "all"; bl = (bursts_of(pred) - bursts_of(f)).abs().mean(-1).sum(1).mean(); loss = loss + a.burst_loss * bl; agg["burst"] += bl.item()
