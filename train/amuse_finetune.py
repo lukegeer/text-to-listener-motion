@@ -208,6 +208,7 @@ if a.arch == "wide":
             if a.text: s.text = nn.Linear(384, d)
             if a.persona: s.dials = nn.Linear(ND, d)
             if a.frame_audio: s.aud = nn.Sequential(nn.LayerNorm(768), nn.Linear(768, d))
+            if a.frame_audio: nn.init.zeros_(s.aud[1].weight); nn.init.zeros_(s.aud[1].bias)  # the audio starts at zero, so a checkpoint trained without it is unchanged at the start
             if a.coarse: s.crs = nn.Linear(nf, d)
             if s.both: s.person = nn.Embedding(N_PEOPLE + 1, d)  # person index 0 = unknown or dropped
             if a.style_code: s.cenc = nn.Sequential(nn.Linear(nf, 64), nn.GELU(), nn.Linear(64, 64)); s.cout = nn.Linear(128, a.style_code); s.code = nn.Linear(a.style_code, d)
