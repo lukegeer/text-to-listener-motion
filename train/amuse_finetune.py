@@ -93,6 +93,7 @@ ap.add_argument("--audio-guidance", type=float, default=0, help="sampling: guida
 ap.add_argument("--dial-noise", type=float, default=0, help="with --dial-loss: std of Gaussian noise added to the z-scored dial inputs during training (the targets stay the person's own), so the dial vector cannot serve as a person id; 0 = off")
 ap.add_argument("--streams", action="store_true", help="wide, full body: three streams in one denoiser (head with jaw and eyes; torso with arms and hands; legs with the root), each with its own input, transformer, output, condition and dial layers on its own feature columns. Before every layer a stream adds a small MLP of the other two streams' frame tokens, read without gradient, so a part's loss updates only its own stream. Resumed from a whole-body checkpoint, every stream starts as a copy of it")
 ap.add_argument("--energy-loss", type=float, default=0, help="x0, full body: weight of the motion-energy floor (STEER, arXiv 2607.23840). Per region (neck and head; torso, arms and hands; legs) the energy is the root-mean-square frame-to-frame change of the clean prediction, here of its 5-frame average so frame-level shaking does not count as movement. The loss is charged only where the prediction moves less than 0.9 of its target clip, at every noise level as in the paper, or with --energy-snr c faded out at the noisy steps (weight min(SNR,c)/c), where the right prediction is the still mean")
+ap.add_argument("--burst-loss", type=float, default=0, help="x0, full body: weight of the burst loss. Per region the motion energy is taken in every half-second window of the clip, the windows are sorted from busiest to stillest, and the clean prediction's sorted list is charged for its distance from the target clip's (L1). So a clip has to be still for as long, and busy for as long and as strongly, as its target, at any times it likes. The energy floor alone was met by a steady 1.3 Hz bob of 5 to 12 degrees for the whole clip, where real head movement is a few bursts between still stretches")
 ap.add_argument("--energy-cap", type=float, default=0, help="with --energy-loss: also charge a region for moving more than this multiple of its target clip (1.1 = a band from 0.9 to 1.1); 0 = floor only. The floor alone at every noise level overshot: head and body 1.2 times real speed, nods in 58 of 96 chunks where real has 28, still frames 0.06 where real has 0.22")
 ap.add_argument("--energy-snr", type=float, default=0, help="with --energy-loss: fade the energy floor out at the noisy steps, weight min(SNR,c)/c; 0 = every noise level counts the same. With c = 5 the floor was already met in training (loss 0.00003 beside a diffusion loss of 0.05) and did nothing")
 ap.add_argument("--frames", type=int, default=300, help="frames per chunk (300 for the 10 s listener chunks, 120 for the 4 s behavior windows)")
@@ -326,6 +327,9 @@ ECOLS = [[6 * JOINTS.index(j) + k for j in js if j in JOINTS for k in range(6)] 
 def energy_of(x):  # (B,T,NF) normalized features -> (B,3) motion energy per region: neck and head, torso with arms and hands, legs
     v = F.avg_pool1d(x.transpose(1, 2), 5, 1).diff(dim=2)
     return torch.stack([(v[:, c].pow(2).mean((1, 2)) + 1e-8).sqrt() for c in ECOLS], 1)
+def bursts_of(x):  # (B,T,NF) normalized features -> (B,3,windows) motion energy of every half-second window per region, sorted from busiest to stillest
+    v = F.avg_pool1d(x.transpose(1, 2), 5, 1).diff(dim=2).pow(2)
+    return torch.stack([(F.avg_pool1d(v[:, c].mean(1, keepdim=True), 15, 1)[:, 0] + 1e-6).sqrt() for c in ECOLS], 1).sort(-1, descending=True).values
 def wob_of(x):  # (B,T,NF) normalized features -> (B,) wobble in cm: how far the wrists, elbows, neck and a point 10 cm in front of the head sit from their own 7-frame average, root mean square over frames and points (the fast part of the movement, above about 2 Hz)
     f = x * SD + MU; B = f.shape[0]; G, P = fk_of(p3d.rotation_6d_to_matrix(f[..., :6 * len(JOINTS)].reshape(B, T, len(JOINTS), 6))[:, :, 1:22])
     g = torch.cat([P[:, :, [18, 19, 20, 21, 12]], (P[:, :, 15] + 0.1 * G[15][..., 2])[:, :, None]], 2).flatten(2).transpose(1, 2)
@@ -576,7 +580,7 @@ log = open(out / "log.jsonl", "a")
 print("before:", json.dumps(evaluate()), flush=True)
 step = 0
 for epoch in range(start, a.epochs):
-    t0 = time.time(); perm = np.random.permutation(tr_idx); agg = dict(rec=0.0, kl=0.0, diff=0.0, dial=0.0, pen=0.0, pen_real=0.0, div=0.0, wob=0.0, wob_real=0.0, energy=0.0, gn=0.0, gn_max=0.0, n=0)
+    t0 = time.time(); perm = np.random.permutation(tr_idx); agg = dict(rec=0.0, kl=0.0, diff=0.0, dial=0.0, pen=0.0, pen_real=0.0, div=0.0, wob=0.0, wob_real=0.0, energy=0.0, burst=0.0, gn=0.0, gn_max=0.0, n=0)
     for i in range(0, len(perm) - a.batch + 1, a.batch):
         b = perm[i:i + a.batch]; f = feats_of(b); B = len(b)
         if a.raw:
@@ -600,6 +604,9 @@ for epoch in range(start, a.epochs):
                 assert a.pred == "x0" and a.parts == "all"; ac = train_sched.alphas_cumprod.to(dev)[t]; er, eg = energy_of(f), energy_of(pred)
                 en = ((F.relu(0.9 * er - eg) + (F.relu(eg - a.energy_cap * er) if a.energy_cap else 0)).sum(1) * ((ac / (1 - ac)).clamp(max=a.energy_snr) / a.energy_snr if a.energy_snr else 1)).mean(); loss = loss + a.energy_loss * en; agg["energy"] += en.item()
                 if step == 0: print("energy per region (head, torso, legs): real", [round(v, 4) for v in er.mean(0).tolist()], "predicted", [round(v, 4) for v in eg.mean(0).tolist()], "loss", round(en.item(), 4), "diff", round(diff.item(), 4), flush=True)
+            if a.burst_loss:
+                assert a.pred == "x0" and a.parts == "all"; bl = (bursts_of(pred) - bursts_of(f)).abs().mean(-1).sum(1).mean(); loss = loss + a.burst_loss * bl; agg["burst"] += bl.item()
+                if step == 0: print("burst loss", round(bl.item(), 4), "diff", round(diff.item(), 4), flush=True)
             if a.dial_loss:
                 if a.dial_steps:
                     b8 = np.sort(b)[:a.dial_batch]
@@ -648,7 +655,7 @@ for epoch in range(start, a.epochs):
         agg["rec"] += rec.item(); agg["kl"] += kl.item(); agg["diff"] += diff.item(); agg["n"] += 1; step += 1
         if step % 100 == 0: print(f"ep {epoch} step {step} rec {rec.item():.5f} kl {kl.item():.3f} diff {diff.item():.4f} {time.time() - t0:.0f}s", flush=True)
         if a.max_steps and step >= a.max_steps: print(f"{a.max_steps} steps in {time.time() - t0:.1f}s, {len(tr_idx) // a.batch} steps per epoch", flush=True); sys.exit()
-    ev = evaluate(); rec_ = {k: agg[k] / max(agg["n"], 1) for k in ("rec", "kl", "diff", "dial", "pen", "pen_real", "div", "wob", "wob_real", "energy", "gn")}; rec_["gn_max"] = agg["gn_max"]
+    ev = evaluate(); rec_ = {k: agg[k] / max(agg["n"], 1) for k in ("rec", "kl", "diff", "dial", "pen", "pen_real", "div", "wob", "wob_real", "energy", "burst", "gn")}; rec_["gn_max"] = agg["gn_max"]
     line = dict(epoch=epoch, time_s=round(time.time() - t0), train=rec_, test=ev); log.write(json.dumps(line) + "\n"); log.flush()
     print(json.dumps(line), flush=True)
     save(out / "last.pt", epoch)
