@@ -28,6 +28,7 @@ def dump(d, name, arr):
                  expressions=np.zeros((T, 100), np.float32), trans=np.tile([0, 1.28, 0], (T, 1)).astype(np.float32), model="smplx2020", gender="neutral", mocap_frame_rate=30)
 dump(OUT / "real", "gt", full)
 RES = float(os.environ.get("AMUSE_RESID", 0))
+MUL = eval(os.environ.get("AMUSE_MUL", "{}"))  # check: scale named dials after the text model or the hand-set vector, AMUSE_MUL="dict(arms_speed=0.5)"
 if RES:
     Z = CLIPZ[tr_idx].cpu().numpy(); who = np.array([rows[i]["participant"] for i in tr_idx])
     POOL = np.concatenate([Z[who == p] - Z[who == p].mean(0) for p in np.unique(who) if (who == p).sum() >= 8])
@@ -36,6 +37,7 @@ if RES:
 with torch.no_grad():
     for k in [int(x) for x in os.environ.get("AMUSE_PERSONAS", "0,4").split(",")]:
         d = enc([PERSONAS[k]]).cpu().numpy()[0] if TEXT else dial_vec(k); d = d * (np.abs(d) >= float(os.environ.get("AMUSE_KEEP", 0)))
+        d = d * np.array([MUL.get(n, 1) for n in DIAL_NAMES], np.float32); print("persona %d dials %s" % (k, {n: round(float(v), 2) for n, v in zip(DIAL_NAMES, d) if abs(v) >= 0.5}), flush=True)
         d = d[None]
         if RES:  # a person is a spread of clips: each clip gets the written dials plus how one real training clip differs from its own person's mean, scaled
             own = CLIPZ[np.sort(idx)].cpu().numpy()
