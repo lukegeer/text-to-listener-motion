@@ -56,6 +56,7 @@ ap.add_argument("--min-snr", type=float, default=0, help="min-SNR loss weighting
 ap.add_argument("--head-plan", default="", help="streams: head first. Path of head_tokens.pt (head_tokens.py). Every stream gets the head's moves (neck and head, clip mean removed, 12 features per frame) as a per-frame input that is never dropped: in training the token reconstruction of the clip's own head, in sampling the tokens the head generator draws from the speaker audio and the dials given")
 ap.add_argument("--plan-real", action="store_true", help="with --head-plan: sample with the real clip's head tokens instead of generated ones, the check that the diffuser follows the plan")
 ap.add_argument("--plan-smooth", type=float, default=0, help="sampling: Gaussian blur along time (sigma in frames) on the generated torso and legs token plans, for softer starts and stops of the arm moves; the head plan is left alone; 0 = off")
+ap.add_argument("--head-smooth", type=float, default=0, help="sampling: the same blur on the generated head plan (sigma in frames); nods are fast, so keep it under 2; 0 = off")
 ap.add_argument("--plan-add", action="store_true", help="with --head-plan: only the head stream gets the head plan (torso and legs see the head through their links alone), and the head columns the model diffuses are the clip minus the plan (posture and fine detail); the plan is added back after sampling, so the planned moves keep their full size. Diffusion loss only, not with the losses that read the pose; sampling guidance reads the pose with the plans added")
 ap.add_argument("--torso-plan", default="", help="with --plan-add: path of torso_tokens.pt (head_tokens.py with PART=torso). The torso stream gets its own token plan the way the head stream gets the head plan; its generator sees the head only as the head's speed per token slot")
 ap.add_argument("--legs-plan", default="", help="with --plan-add: path of legs_tokens.pt, the same for the legs stream")
@@ -508,9 +509,12 @@ def sample(conds, B, guidance):
     sched = ddim; sched.set_timesteps(a.steps or model.num_inference_timesteps)
     z = torch.randn((B, T, NF) if a.raw else (B, S, D), device=dev) * sched.init_noise_sigma
     if a.head_plan and not a.plan_real: conds = list(conds); au = conds[5] if PLAN_AUD else torch.zeros(B, NT, 768, device=dev); hp = PVQ.decode(gen_tokens(PGEN, au, conds[4])); conds[8] = torch.cat([hp] + [v.decode(gen_tokens(g, au, conds[4], env=env_of(hp))) for _, _, v, g in BODY], -1)  # head first: the head generator draws this clip's head moves from the audio and the dials
-    if a.plan_smooth and a.head_plan and not a.plan_real and BODY:
-        r = int(3 * a.plan_smooth + 1); k = torch.exp(-torch.arange(-r, r + 1, device=dev).float() ** 2 / (2 * a.plan_smooth ** 2)); bp = conds[8][..., 12:]
-        conds[8] = torch.cat([conds[8][..., :12], F.conv1d(F.pad(bp.transpose(1, 2), (r, r), mode="replicate").reshape(-1, 1, T + 2 * r), (k / k.sum())[None, None]).reshape(B, -1, T).transpose(1, 2)], -1)
+    if (a.plan_smooth or a.head_smooth) and a.head_plan and not a.plan_real:
+        def blur(x, sg):  # Gaussian along time, edges repeated
+            if not sg or not x.shape[-1]: return x
+            r = int(3 * sg + 1); k = torch.exp(-torch.arange(-r, r + 1, device=dev).float() ** 2 / (2 * sg ** 2))
+            return F.conv1d(F.pad(x.transpose(1, 2), (r, r), mode="replicate").reshape(-1, 1, T + 2 * r), (k / k.sum())[None, None]).reshape(B, -1, T).transpose(1, 2)
+        conds[8] = torch.cat([blur(conds[8][..., :12], a.head_smooth), blur(conds[8][..., 12:], a.plan_smooth)], -1)
     zero = [torch.zeros_like(c) for c in conds]; zero[7] = torch.full_like(conds[7], 3); zero[8] = conds[8]  # the unconditioned gate is "unknown", not the busiest class
     if a.audio_guidance: zero = [torch.zeros_like(c) if i in (0, 1, 2, 5) else c for i, c in enumerate(conds)]; guidance = a.audio_guidance
     ts = sched.timesteps.to(dev)
