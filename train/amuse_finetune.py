@@ -273,7 +273,7 @@ if a.head_plan:  # the head vocabulary and the head token generator, frozen
     hck = torch.load(a.head_plan, map_location=dev); PVQ, PGEN = VQ().to(dev).eval(), Gen().to(dev).eval(); PVQ.load_state_dict(hck["vq"]); PGEN.load_state_dict(hck["gen"]); PLAN_AUD = not hck.get("noaud")
     BODY = []  # (stream, columns, vocabulary, generator) of the body parts with their own token plan
     for i, (n, path) in enumerate((("torso", a.torso_plan), ("legs", a.legs_plan)), 1):
-        if path: assert a.plan_add and len(PC[n]) == (66, 54)[i - 1]; k = torch.load(path, map_location=dev); v, g = VQ(len(PC[n])).to(dev).eval(), Gen(env=True).to(dev).eval(); v.load_state_dict(k["vq"]); g.load_state_dict(k["gen"]); BODY.append((i, PC[n], v, g))
+        if path: assert a.plan_add and len(PC[n]) == (66, 54)[i - 1]; k = torch.load(path, map_location=dev); v, g = VQ(len(PC[n]), g=k.get("G", 1)).to(dev).eval(), Gen(env=True, g=k.get("G", 1)).to(dev).eval(); v.load_state_dict(k["vq"]); g.load_state_dict(k["gen"]); BODY.append((i, PC[n], v, g))
     PALL, PSL = HC + sum((c for _, c, _, _ in BODY), []), {0: (0, 12)}  # the columns with a plan in the order of the plan's last axis, and each stream's slice of it
     for i, c, _, _ in BODY: PSL[i] = (max(e for _, e in PSL.values()), max(e for _, e in PSL.values()) + len(c))
     for p in [q for m in [PVQ, PGEN] + [m for b in BODY for m in b[2:]] for q in m.parameters()]: p.requires_grad = False

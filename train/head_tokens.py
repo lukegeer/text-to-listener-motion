@@ -19,47 +19,51 @@ import math
 HC = [6 * j + k for j in (12, 15) for k in range(6)]; K, HOP = 512, 5; NT = T // HOP  # neck and head columns, vocabulary, frames per token, tokens per clip
 PC = dict(head=HC, torso=[6 * j + k for j in (3, 6, 9, 13, 14, 16, 17, 18, 19, 20, 21) for k in range(6)], legs=[6 * j + k for j in (0, 1, 2, 4, 5, 7, 8, 10, 11) for k in range(6)])  # token columns per part; fingers, jaw, eyes and the root position stay with the diffuser
 class VQ(nn.Module):
-    def __init__(s, nf=12, d=256, c=64):
-        super().__init__(); g = nn.GELU
+    def __init__(s, nf=12, d=256, c=64, g=1):  # g: codes per token slot, the latent cut in g equal pieces, each with its own vocabulary of K; ids are (B, NT * g), slot by slot
+        super().__init__(); s.g = g; c -= c % g; g = nn.GELU
         s.enc = nn.Sequential(nn.Conv1d(nf, d, 5, padding=2), g(), nn.Conv1d(d, d, 5, padding=2), g(), nn.Conv1d(d, d, HOP, stride=HOP), g(), nn.Conv1d(d, d, 3, padding=1), g(), nn.Conv1d(d, c, 1))
         s.dec = nn.Sequential(nn.Conv1d(c, d, 3, padding=1), g(), nn.Conv1d(d, d, 3, padding=1), g(), nn.ConvTranspose1d(d, d, HOP, stride=HOP), g(), nn.Conv1d(d, d, 5, padding=2), g(), nn.Conv1d(d, nf, 5, padding=2))
-        s.register_buffer("cb", torch.randn(K, c)); s.register_buffer("n", torch.zeros(K)); s.register_buffer("m", torch.zeros(K, c))
-    def ids_of(s, x): return (lambda z: torch.cdist(z, s.cb[None].expand(len(z), -1, -1)).argmin(-1))(s.enc(x.transpose(1, 2)).transpose(1, 2))
-    def decode(s, ids): return s.dec(s.cb[ids].transpose(1, 2)).transpose(1, 2)
+        s.register_buffer("cb", torch.randn(s.g * K, c // s.g)); s.register_buffer("n", torch.zeros(s.g * K)); s.register_buffer("m", torch.zeros(s.g * K, c // s.g))
+    def pick(s, z):  # (B,NT,c) -> the nearest code of each piece, (B,NT,g)
+        zz, cb = z.reshape(len(z), -1, s.g, s.cb.shape[1]), s.cb.view(s.g, K, -1); return torch.stack([torch.cdist(zz[:, :, j], cb[j][None].expand(len(z), -1, -1)).argmin(-1) for j in range(s.g)], -1)
+    def look(s, ids): return s.cb[ids.view(len(ids), -1, s.g) + K * torch.arange(s.g, device=ids.device)].flatten(2)  # (B,NT*g) -> (B,NT,c)
+    def ids_of(s, x): return s.pick(s.enc(x.transpose(1, 2)).transpose(1, 2)).flatten(1)
+    def decode(s, ids): return s.dec(s.look(ids).transpose(1, 2)).transpose(1, 2)
     def forward(s, x):
-        z = s.enc(x.transpose(1, 2)).transpose(1, 2); zf = z.detach().flatten(0, 1)
-        if s.training:  # codebook by moving average; a code nobody uses is moved onto a random encoder output
-            dead = s.n < 0.01
-            if dead.any(): r = zf[torch.randint(0, len(zf), (int(dead.sum()),), device=zf.device)]; s.cb[dead] = r; s.m[dead] = r; s.n[dead] = 1
-        ids = torch.cdist(z, s.cb[None].expand(len(z), -1, -1)).argmin(-1); q = s.cb[ids]
+        z = s.enc(x.transpose(1, 2)).transpose(1, 2); zf = z.detach().reshape(-1, s.g, s.cb.shape[1])
+        if s.training:  # codebook by moving average; a code nobody uses is moved onto a random encoder output of its own piece
+            dead = (s.n < 0.01).nonzero()[:, 0]
+            if len(dead): r = zf[torch.randint(0, len(zf), (len(dead),), device=zf.device), dead // K]; s.cb[dead] = r; s.m[dead] = r; s.n[dead] = 1
+        ids = s.pick(z).flatten(1); q = s.look(ids)
         if s.training:
-            oh = F.one_hot(ids.flatten(), K).float(); s.n.mul_(0.99).add_(oh.sum(0), alpha=0.01); s.m.mul_(0.99).add_(oh.T @ zf, alpha=0.01); s.cb.copy_(s.m / s.n.clamp_min(1e-5)[:, None])
+            oh = F.one_hot((ids.view(-1, s.g) + K * torch.arange(s.g, device=ids.device)).flatten(), s.g * K).float(); s.n.mul_(0.99).add_(oh.sum(0), alpha=0.01); s.m.mul_(0.99).add_(oh.T @ zf.flatten(0, 1), alpha=0.01); s.cb.copy_(s.m / s.n.clamp_min(1e-5)[:, None])
         return s.dec((z + (q - z).detach()).transpose(1, 2)).transpose(1, 2), ids, F.mse_loss(z, q.detach())
 
 class Gen(nn.Module):
-    def __init__(s, d=384, L=6, env=False, drop=0.1):  # env: a body part's generator also gets one number per token slot, how much the head moves there
-        super().__init__(); s.env = nn.Linear(1, d) if env else None; s.tok = nn.Embedding(K + 1, d); s.pos = nn.Parameter(torch.randn(1, NT + 1, d) * 0.02); s.aud = nn.Sequential(nn.LayerNorm(768), nn.Linear(768, d)); s.dial = nn.Linear(ND, d)
+    def __init__(s, d=384, L=6, env=False, drop=0.1, g=1):  # env: a body part's generator also gets one number per token slot, how much the head moves there; g: codes per slot, as in VQ
+        super().__init__(); s.g = g; s.env = nn.Linear(1, d) if env else None; s.tok = nn.Embedding(g * (K + 1), d); s.pos = nn.Parameter(torch.randn(1, NT * g + 1, d) * 0.02); s.aud = nn.Sequential(nn.LayerNorm(768), nn.Linear(768, d)); s.dial = nn.Linear(ND, d)
         s.enc = nn.TransformerEncoder(nn.TransformerEncoderLayer(d, 8, 4 * d, drop, "gelu", batch_first=True, norm_first=True), L); s.out = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, K))
-    def forward(s, ids, aud, dials, env=None): return s.out(s.enc(torch.cat([s.dial(dials)[:, None], s.tok(ids) + s.aud(aud) + (s.env(env) if s.env is not None else 0)], 1) + s.pos)[:, 1:])  # ids: K means not chosen yet
+    def forward(s, ids, aud, dials, env=None):  # ids: K means not chosen yet
+        return s.out(s.enc(torch.cat([s.dial(dials)[:, None], s.tok(ids + (K + 1) * (torch.arange(ids.shape[1], device=ids.device) % s.g)) + (s.aud(aud) + (s.env(env) if s.env is not None else 0)).repeat_interleave(s.g, 1)], 1) + s.pos)[:, 1:])
 
 def env_of(h):  # (B,T,12) head moves -> (B,NT,1): the head's speed in each token slot, all a body part's generator sees of the head
     return 10 * F.pad(h.diff(dim=1).pow(2).mean(-1), (1, 0)).view(len(h), NT, HOP).mean(-1, keepdim=True).sqrt()
 @torch.no_grad()
-def gen_tokens(gen, aud, dials, steps=None, w=None, env=None):  # fill the 60 tokens over a few steps: sample every open slot, keep the most confident ones, reopen the rest; dial guidance w
-    steps, w, B = steps or int(os.environ.get("TOK_STEPS", 12)), w or float(os.environ.get("HEAD_W", 2)), len(aud); ids = torch.full((B, NT), K, device=dev)
+def gen_tokens(gen, aud, dials, steps=None, w=None, env=None):  # fill the tokens (60 slots times the codes per slot) over a few steps: sample every open slot, keep the most confident ones, reopen the rest; dial guidance w
+    steps, w, B, N = steps or int(os.environ.get("TOK_STEPS", 12)), w or float(os.environ.get("HEAD_W", 2)), len(aud), NT * gen.g; ids = torch.full((B, N), K, device=dev)
     def probs(ids):
         lg = gen(ids, aud, dials, env)
         if w != 1: lu = gen(ids, aud, torch.zeros_like(dials), env); lg = lu + w * (lg - lu)
         return F.softmax(lg, -1)
     for i in range(steps):
-        p = probs(ids); smp = torch.multinomial(p.flatten(0, 1), 1).view(B, NT); conf = p.gather(-1, smp[..., None])[..., 0].log()
-        open_ = ids == K; smp = torch.where(open_, smp, ids); n = int(NT * math.cos(math.pi / 2 * (i + 1) / steps))
+        p = probs(ids); smp = torch.multinomial(p.flatten(0, 1), 1).view(B, N); conf = p.gather(-1, smp[..., None])[..., 0].log()
+        open_ = ids == K; smp = torch.where(open_, smp, ids); n = int(N * math.cos(math.pi / 2 * (i + 1) / steps))
         if n == 0: break
         conf = torch.where(open_, conf - 4.5 * (1 - (i + 1) / steps) * torch.log(-torch.log(torch.rand_like(conf).clamp_min(1e-9))), torch.full_like(conf, float("inf")))
         ids = torch.where(conf <= conf.sort(1).values[:, n - 1:n], torch.full_like(smp, K), smp)
     for _ in range(int(os.environ.get("TOK_REFINE", 0))):  # a second look: with the whole sequence in view, the fifth of the tokens the model finds least likely are drawn again
-        conf = probs(smp).gather(-1, smp[..., None])[..., 0]; redo = conf <= conf.sort(1).values[:, NT // 5 - 1:NT // 5]
-        smp = torch.where(redo, torch.multinomial(probs(torch.where(redo, torch.full_like(smp, K), smp)).flatten(0, 1), 1).view(B, NT), smp)
+        conf = probs(smp).gather(-1, smp[..., None])[..., 0]; redo = conf <= conf.sort(1).values[:, N // 5 - 1:N // 5]
+        smp = torch.where(redo, torch.multinomial(probs(torch.where(redo, torch.full_like(smp, K), smp)).flatten(0, 1), 1).view(B, N), smp)
     return smp
 
 # ---- data ----
@@ -81,7 +85,7 @@ def aud_of(idx): return torch.from_numpy(AUD[idx]).to(dev).float() * (0.0 if os.
 if __name__ == "__main__":
     tr, te = torch.from_numpy(tr_idx), torch.from_numpy(te_idx)
     # ---- stage 1: the vocabulary ----
-    vq = VQ(len(MC)).to(dev); opt = torch.optim.AdamW(vq.parameters(), lr=3e-4)
+    G = int(os.environ.get("VQ_G", 1)); vq = VQ(len(MC), g=G).to(dev); opt = torch.optim.AdamW(vq.parameters(), lr=3e-4)
     if os.environ.get("VQ_FROM"): vq.load_state_dict(torch.load(os.environ["VQ_FROM"], map_location=dev)["vq"])  # keep the vocabulary the diffuser was trained with, train the generator only
     for step in range(0 if os.environ.get("VQ_FROM") else int(os.environ.get("VQ_STEPS", 8000))):
         x = MOV[tr[torch.randint(0, len(tr), (256,))]].to(dev); rec, ids, com = vq(x)
@@ -89,26 +93,26 @@ if __name__ == "__main__":
         if step % 1000 == 0: print("vq step", step, "loss %.4f" % loss.item(), "codes in batch", ids.unique().numel(), flush=True)
     vq.eval()
     with torch.no_grad():
-        IDS = torch.zeros(len(rows), NT, dtype=torch.long)
+        IDS = torch.zeros(len(rows), NT * G, dtype=torch.long)
         for i in range(0, len(allidx), 512): IDS[allidx[i:i + 512]] = vq.ids_of(MOV[allidx[i:i + 512]].to(dev)).cpu()
         x = MOV[te[:512]].to(dev); r = vq.decode(IDS[te[:512]].to(dev)); m = HMEAN[te[:512]].to(dev); pr, pg = (pitch_of(x, m), pitch_of(r, m)) if PART == "head" else (x.flatten(1), r.flatten(1))  # head: pitch in degrees; other parts: normalized units
-        use = torch.bincount(IDS[tr].flatten(), minlength=K).float(); pp = use / use.sum()
+        use = torch.bincount((IDS[tr].view(len(tr), NT, G) + K * torch.arange(G)).flatten(), minlength=G * K).float(); pp = use / use.sum()
         PH = [IDS]  # PHASES=n: the generator also trains on every clip started 1 to n-1 frames later (last frame held), n times the token sequences
         for sh in range(1, int(os.environ.get("PHASES", 1))):
             I2 = IDS.clone()
             for i in range(0, len(allidx), 512): mv = MOV[allidx[i:i + 512]].to(dev); I2[allidx[i:i + 512]] = vq.ids_of(torch.cat([mv[:, sh:], mv[:, -1:].expand(-1, sh, -1)], 1)).cpu()
             PH.append(I2)
-        print("vocabulary, held-out: error %.2f mean (real moves %.2f std within a clip; degrees of pitch for the head, normalized units otherwise), speed ratio %.2f, codes used %d of %d, perplexity %.0f" % ((pr - pg).abs().mean().item(), pr.std(1).mean().item(),
-              (r.diff(dim=1).abs().mean() / x.diff(dim=1).abs().mean()).item(), int((use > 0).sum()), K, torch.exp(-(pp * (pp + 1e-12).log()).sum()).item()), flush=True)
+        print("vocabulary, held-out: error %.2f mean (real moves %.2f std within a clip; degrees of pitch for the head, normalized units otherwise), speed ratio %.2f, move size kept %.2f, codes used %d of %d, perplexity %.0f" % ((pr - pg).abs().mean().item(), pr.std(1).mean().item(),
+              (r.diff(dim=1).abs().mean() / x.diff(dim=1).abs().mean()).item(), (r.std(1).mean() / x.std(1).mean()).item(), int((use > 0).sum()), G * K, torch.exp(-(pp * (pp + 1e-12).log()).sum()).item()), flush=True)
     # ---- stage 2: the generator ----
-    gen = Gen(env=PART != "head", drop=float(os.environ.get("GEN_DROP", 0.1))).to(dev); opt = torch.optim.AdamW(gen.parameters(), lr=3e-4, weight_decay=0.05); CZ = CLIPZ.to(dev); best, best_sd, since = 1e9, None, 0
+    gen = Gen(env=PART != "head", drop=float(os.environ.get("GEN_DROP", 0.1)), g=G).to(dev); opt = torch.optim.AdamW(gen.parameters(), lr=3e-4, weight_decay=0.05); CZ = CLIPZ.to(dev); best, best_sd, since = 1e9, None, 0
     def masked_ce(idx, g, shuffle=False):  # cross-entropy on the hidden tokens, the share hidden drawn as in sampling
-        ids = IDS[idx].to(dev); hid = torch.rand(ids.shape, generator=g, device=dev) < torch.cos(math.pi / 2 * torch.rand((len(ids), 1), generator=g, device=dev)).clamp_min(1 / NT)
+        ids = IDS[idx].to(dev); hid = torch.rand(ids.shape, generator=g, device=dev) < torch.cos(math.pi / 2 * torch.rand((len(ids), 1), generator=g, device=dev)).clamp_min(1 / NT / G)
         au = aud_of(np.asarray(idx)); au = au.roll(1, 0) if shuffle else au
         return F.cross_entropy(gen(torch.where(hid, K, ids), au, CZ[idx], env_at(idx))[hid], ids[hid])
     for step in range(int(os.environ.get("GEN_STEPS", 20000))):
         idx = tr[torch.randint(0, len(tr), (256,))].sort().values; ids = PH[np.random.randint(len(PH))][idx].to(dev)
-        hid = torch.rand(ids.shape, device=dev) < torch.cos(math.pi / 2 * torch.rand((len(ids), 1), device=dev)).clamp_min(1 / NT)
+        hid = torch.rand(ids.shape, device=dev) < torch.cos(math.pi / 2 * torch.rand((len(ids), 1), device=dev)).clamp_min(1 / NT / G)
         d = CZ[idx] * (torch.rand((len(idx), 1), device=dev) >= 0.15)
         loss = F.cross_entropy(gen(torch.where(hid, K, ids), aud_of(idx.numpy()), d, env_at(idx))[hid], ids[hid]); opt.zero_grad(); loss.backward(); nn.utils.clip_grad_norm_(gen.parameters(), 1.0); opt.step()
         if step % 500 == 0:
@@ -120,7 +124,7 @@ if __name__ == "__main__":
             if v < best: best, best_sd, since = v, {k: t.clone() for k, t in gen.state_dict().items()}, 0
             else: since += 1
             if since >= 6: break
-    gen.load_state_dict(best_sd); gen.eval(); torch.save(dict(vq=vq.state_dict(), gen=gen.state_dict(), K=K, HOP=HOP, noaud=bool(os.environ.get("HEAD_NOAUD")), part=PART), OUT / (PART + "_tokens.pt"))
+    gen.load_state_dict(best_sd); gen.eval(); torch.save(dict(vq=vq.state_dict(), gen=gen.state_dict(), K=K, HOP=HOP, G=G, noaud=bool(os.environ.get("HEAD_NOAUD")), part=PART), OUT / (PART + "_tokens.pt"))
     # ---- the check ----
     if PART != "head":  # speed of the part (normalized units per second, all its columns) in place of head pitch
         with torch.no_grad():
