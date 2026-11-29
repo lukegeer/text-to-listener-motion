@@ -55,7 +55,7 @@ ap.add_argument("--still-weight", type=float, default=1, help="loss weight on fr
 ap.add_argument("--min-snr", type=float, default=0, help="min-SNR loss weighting: per-step weight min(SNR, gamma) for x0 prediction (eps: divided by SNR); 0 = plain")
 ap.add_argument("--head-plan", default="", help="streams: head first. Path of head_tokens.pt (head_tokens.py). Every stream gets the head's moves (neck and head, clip mean removed, 12 features per frame) as a per-frame input that is never dropped: in training the token reconstruction of the clip's own head, in sampling the tokens the head generator draws from the speaker audio and the dials given")
 ap.add_argument("--plan-real", action="store_true", help="with --head-plan: sample with the real clip's head tokens instead of generated ones, the check that the diffuser follows the plan")
-ap.add_argument("--plan-add", action="store_true", help="with --head-plan: only the head stream gets the head plan (torso and legs see the head through their links alone), and the head columns the model diffuses are the clip minus the plan (posture and fine detail); the plan is added back after sampling, so the planned moves keep their full size. Diffusion loss only; not with losses or sampling guidance that read the pose")
+ap.add_argument("--plan-add", action="store_true", help="with --head-plan: only the head stream gets the head plan (torso and legs see the head through their links alone), and the head columns the model diffuses are the clip minus the plan (posture and fine detail); the plan is added back after sampling, so the planned moves keep their full size. Diffusion loss only, not with the losses that read the pose; sampling guidance reads the pose with the plans added")
 ap.add_argument("--torso-plan", default="", help="with --plan-add: path of torso_tokens.pt (head_tokens.py with PART=torso). The torso stream gets its own token plan the way the head stream gets the head plan; its generator sees the head only as the head's speed per token slot")
 ap.add_argument("--legs-plan", default="", help="with --plan-add: path of legs_tokens.pt, the same for the legs stream")
 ap.add_argument("--coarse", type=float, default=0, help="wide: refine mode, the target low-passed below this Hz (posture, slow turns; what the backbone stands in for) is added to every frame token and never dropped, so the model only has to add the detail; 0 = off")
@@ -264,7 +264,7 @@ if a.arch == "wide":
     print(f"wide denoiser: {sum(p.numel() for p in den.parameters()) / 1e6:.1f} M params", flush=True)
 for p in list(vae.parameters()) + list(den.parameters()): p.requires_grad = True
 if a.head_plan:  # the head vocabulary and the head token generator, frozen
-    assert a.streams and not a.coarse and a.dial_source == "clip"; assert not a.plan_add or not (a.energy_loss or a.burst_loss or a.spec_loss or a.dial_loss or a.dial_guide)
+    assert a.streams and not a.coarse and a.dial_source == "clip"; assert not a.plan_add or not (a.energy_loss or a.burst_loss or a.spec_loss or a.dial_loss)
     exec(compile(open(Path(__file__).resolve().parent / "head_tokens.py").read().split("# ---- models ----")[1].split("# ---- data ----")[0], "head_tokens_models", "exec"))
     hck = torch.load(a.head_plan, map_location=dev); PVQ, PGEN = VQ().to(dev).eval(), Gen().to(dev).eval(); PVQ.load_state_dict(hck["vq"]); PGEN.load_state_dict(hck["gen"]); PLAN_AUD = not hck.get("noaud")
     BODY = []  # (stream, columns, vocabulary, generator) of the body parts with their own token plan
@@ -519,13 +519,14 @@ def sample(conds, B, guidance):
         else: out = sched.step(e_u + guidance * (e_c - e_u), t, z, eta=model.eta if a.eta < 0 else a.eta); z = out.prev_sample; x0f = out.pred_original_sample
         if a.dial_guide and float(t) < a.dial_guide_t:  # dial guidance: each sample's own clean prediction is moved down the gradient of its own dial error (the z-scored statistics against the dials it was given), a Polyak step of size --dial-guide capped in size; nothing is trained, so every sample keeps the path its noise gave it
             with torch.enable_grad():
-                x0 = x0f.detach().requires_grad_(True)
+                x0 = x0f.detach().requires_grad_(True); xr = x0
+                if a.plan_add: pp = torch.zeros_like(x0); pp[..., PALL] = conds[8]; x0 = x0 + pp  # the pose the statistics and the penalty read: the model's columns plus the token plans
                 e = ((stats_of(x0) - torch.from_numpy(TMU).to(dev).float()) / torch.from_numpy(TSD).to(dev).float() - conds[4][:, :NS]) ** 2
                 if a.dial_guide_pose: e = e * torch.tensor([1.0 if n in POSE_NAMES + ["hand_side"] else 0.0 for n in STAT_NAMES], device=dev)  # posture only: the movement dials' gradients are fast shaking, the posture dials' are a shift of the whole clip
                 elif a.pose_weight != 1: e = e * torch.tensor([a.pose_weight if n in POSE_NAMES + ["hand_side"] else 1.0 for n in STAT_NAMES], device=dev)
                 L = e.sum(1)
                 if a.dial_guide_pen: L = L + a.dial_guide_pen * torch.stack([pen_of(x0[k:k + 1]) for k in range(B)])  # the penetration measure of the training penalty, per sample, so a posture is not reached through the trunk
-                g = torch.autograd.grad(L.sum(), x0)[0]
+                g = torch.autograd.grad(L.sum(), xr)[0]
             d = a.dial_guide * (L / g.flatten(1).pow(2).sum(1).clamp_min(1e-12))[:, None, None] * g; d = torch.nan_to_num(d * (a.dial_guide_cap / d.flatten(1).pow(2).mean(1).sqrt().clamp_min(a.dial_guide_cap))[:, None, None])
             x0f = x0f - d
             if i + 1 < len(ts): z = z - ((1 - ts[i + 1] / 1000) if a.flow else sched.alphas_cumprod.to(dev)[ts[i + 1]].sqrt()) * d

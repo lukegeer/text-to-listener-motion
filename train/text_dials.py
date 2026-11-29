@@ -42,16 +42,25 @@ def phrasings(name):
     if kind == "rate": return [(f"{what.capitalize()} are {{}} in number.", L5("very low", "low", "a bit low", "average", "a bit high", "high", "very high")), (f"{{}} {what}.", L5("Almost no", "Few", "Not many", "Some", "Quite a few", "Many", "Constant")), (f"The {what} come {{}}.", L5("very rarely", "rarely", "not often", "now and then", "fairly often", "often", "very often"))]
     return [(f"{what.capitalize()} are {{}} in size.", L5("very low", "low", "a bit low", "average", "a bit high", "high", "very high")), (f"{{}} {what}.", L5("Tiny", "Small", "Smallish", "Medium", "Largish", "Large", "Huge"))]
 PHR = {n: phrasings(n) for n in DIAL_NAMES}
-level = lambda v: int(np.digitize(v, [-1.75, -1.0, -0.35, 0.35, 1.0, 1.75]))
-def describe(z, mention=None, which=None):  # z (ND,) -> one description; mention: bool mask of dials written; which: phrasing index per dial (None = random)
+# whole-part phrases, the way a person writes a listener: one sentence for a group of dials, at the level of their mean
+QW = L5("Almost no", "Very little", "Little", "Some", "Quite a lot of", "A lot of", "Constant"); VW = L5("stays completely still", "hardly moves", "moves a little", "moves a normal amount", "moves quite a bit", "moves a lot", "never stops moving")
+moving = lambda n, parts: "_" in n and n.split("_")[0] in parts and n.split("_")[1] in ("speed", "rate", "swing")
+GROUPS = dict(head=([k for k, n in enumerate(DIAL_NAMES) if moving(n, ("head",))], [("{} head movement.", QW), ("The head {}.", VW), ("{} nodding or head motion.", QW)]),
+              body=([k for k, n in enumerate(DIAL_NAMES) if moving(n, ("spine", "arms", "hands"))], [("{} body movement.", QW), ("The body {}.", VW), ("{} gesturing.", QW)]),
+              all=([k for k, n in enumerate(DIAL_NAMES) if moving(n, ("head", "spine", "arms", "hands"))], [("{}.", L5("Barely reacts", "Reacts very little", "Reacts little", "Reacts a normal amount", "Reacts quite a bit", "Reacts a lot", "Reacts constantly")), ("A {} listener overall.", L5("motionless", "very quiet", "quiet", "ordinary", "lively", "very lively", "extremely animated")), ("{} movement overall.", QW)]))
+# levels by rank among the training clips (5, 20, 40, 60, 80, 95%), so every level word is used for every dial; the dials are skewed and fixed z cuts never reached the lowest words
+level = lambda v, k: int(np.digitize(v, QB[:, k])) if isinstance(k, int) else int(np.digitize(v, GQ[k]))
+def describe(z, mention=None, which=None, groups=()):  # z (ND,) -> one description; mention: bool mask of dials written; which: phrasing index per dial (None = random); groups: whole-part sentences to add
     out = []
+    for g in groups:
+        t, w = GROUPS[g][1][rng.integers(len(GROUPS[g][1]))]; out.append(t.format(w[level(z[GROUPS[g][0]].mean(), g)]))
     for k, n in enumerate(DIAL_NAMES):
         if mention is not None and not mention[k]: continue
-        t, w = PHR[n][rng.integers(len(PHR[n])) if which is None else which % len(PHR[n])]; s = t.format(w[level(z[k])])
+        t, w = PHR[n][rng.integers(len(PHR[n])) if which is None else which % len(PHR[n])]; s = t.format(w[level(z[k], k)])
         out.append(s[0].upper() + s[1:])
     if which is None: rng.shuffle(out)
     return " ".join(out)
-Z = CLIPZ.cpu().numpy(); ND_ = Z.shape[1]
+Z = CLIPZ.cpu().numpy(); ND_ = Z.shape[1]; QS = [5, 20, 40, 60, 80, 95]; QB = np.nanpercentile(Z[tr_idx], QS, axis=0); GQ = {g: np.nanpercentile(Z[tr_idx][:, m].mean(1), QS) for g, (m, _) in GROUPS.items()}
 print("dials:", DIAL_NAMES, flush=True); print("example:", describe(Z[tr_idx[0]]), flush=True)
 
 # ---- encoder ----
@@ -67,7 +76,11 @@ for ep in range(EPOCHS):
     perm = rng.permutation(tr_idx); tot = 0.0; n = 0; enc.train()
     for i in range(0, len(perm), BS):
         b = perm[i:i + BS]; ment = rng.random((len(b), ND_)) < 0.7; ment[rng.random(len(b)) < 0.2] = True  # a fifth of the descriptions mention everything
-        sents = [describe(Z[j], ment[r]) for r, j in enumerate(b)]; tgt = torch.from_numpy(np.where(ment, Z[b], 0.0).astype(np.float32)).to(dev)
+        short = rng.random(len(b)) < 0.5; ment[short] = rng.random((int(short.sum()), ND_)) < rng.uniform(0.0, 0.15, (int(short.sum()), 1))  # half are short, a handful of dials, the length a person writes
+        grp = [[g for g in GROUPS if rng.random() < (0.4 if short[r] else 0.1)] for r in range(len(b))]; said = ment.copy()  # whole-part sentences; their dials count as mentioned
+        for r, gs in enumerate(grp):
+            for g in gs: ment[r, GROUPS[g][0]] = False; said[r, GROUPS[g][0]] = True  # the part is described once, by its group sentence
+        sents = [describe(Z[j], ment[r], groups=grp[r]) or "A listener." for r, j in enumerate(b)]; ment = said; tgt = torch.from_numpy(np.where(ment, Z[b], 0.0).astype(np.float32)).to(dev)
         loss = F.mse_loss(enc(sents), tgt); opt.zero_grad(); loss.backward(); opt.step(); tot += loss.item() * len(b); n += len(b)
     enc.eval()
     with torch.no_grad():  # held-out: everything mentioned, the last phrasing of every dial (unseen order and words mix), predicted vs true z
@@ -102,10 +115,10 @@ with torch.no_grad():
     res.update(trait_corr=c_tr, pred_corr=c_pr, ident=float(near), texts=texts)
     # hand-written personas on the standard 16 held-out clips, realized head speed, nods and stillness; saved for rendering
     PERSONAS = ["A calm listener who sits very still with the hands clasped in the lap, looking down, and seems a bit down.",
-                "A very cheerful, enthusiastic listener who nods a lot and makes big expressive gestures with the hands.",
+                "A very cheerful, enthusiastic listener who nods a lot and makes big, reaching gestures with the hands.",
                 "Barely reacts. Almost no head movement, very still, neutral in mood.",
-                "An open, relaxed listener leaning back with the elbows wide and the hands apart, looking straight ahead.",
-                "Restless and fidgety, the upper body sways, the hands keep moving and never settle, few nods."]
+                "A very open, relaxed listener leaning far back with the elbows wide and the hands far apart, looking straight ahead.",
+                "A restless, fidgety listener. The body never stops moving. The hands never settle. Few nods."]
     idx = te_idx[::max(1, len(te_idx) // 16)][:16]; full = poses[np.sort(idx)].astype(np.float32); res["personas"] = []
     def dump(d, name, arr):
         d.mkdir(parents=True, exist_ok=True)
