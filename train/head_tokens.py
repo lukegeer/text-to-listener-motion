@@ -113,11 +113,15 @@ if __name__ == "__main__":
         ids = IDS[idx].to(dev); hid = torch.rand(ids.shape, generator=g, device=dev) < torch.cos(math.pi / 2 * torch.rand((len(ids), 1), generator=g, device=dev)).clamp_min(1 / NT / G)
         au = aud_of(np.asarray(idx)); au = au.roll(1, 0) if shuffle else au
         return F.cross_entropy(gen(torch.where(hid, K, ids), au, CZ[idx], env_at(idx))[hid], ids[hid])
-    for step in range(int(os.environ.get("GEN_STEPS", 20000))):
+    save = lambda name: torch.save(dict(vq=vq.state_dict(), gen=gen.state_dict(), K=K, HOP=HOP, G=G, noaud=bool(os.environ.get("HEAD_NOAUD")), part=PART), OUT / name)
+    KEEP = [int(s) for s in os.environ.get("GEN_KEEP", "").split(",") if s]  # GEN_KEEP=2000,4000: no early stop; the generator as it is after each of these steps is saved as <part>_tokens_<step>.pt and training ends at the last one. The copy with the best held-out token loss (saved as before) moves least like a real clip: frozen more often, fast moves of one speed peak (journal 2026-11-30)
+    for step in range(max(KEEP) + 1 if KEEP else int(os.environ.get("GEN_STEPS", 20000))):
+        if step in KEEP: save("%s_tokens_%d.pt" % (PART, step))
         idx = tr[torch.randint(0, len(tr), (256,))].sort().values; ids = PH[np.random.randint(len(PH))][idx].to(dev)
         hid = torch.rand(ids.shape, device=dev) < torch.cos(math.pi / 2 * torch.rand((len(ids), 1), device=dev)).clamp_min(1 / NT / G)
         d = CZ[idx] * (torch.rand((len(idx), 1), device=dev) >= 0.15)
-        loss = F.cross_entropy(gen(torch.where(hid, K, ids), aud_of(idx.numpy()), d, env_at(idx))[hid], ids[hid]); opt.zero_grad(); loss.backward(); nn.utils.clip_grad_norm_(gen.parameters(), 1.0); opt.step()
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bool(os.environ.get("GEN_AMP"))): loss = F.cross_entropy(gen(torch.where(hid, K, ids), aud_of(idx.numpy()), d, env_at(idx))[hid].float(), ids[hid])  # GEN_AMP=1: half-precision activations, for the 8-code generators on a shared card (480 tokens a clip at batch 256 needs more than 24 GB in full precision)
+        opt.zero_grad(); loss.backward(); nn.utils.clip_grad_norm_(gen.parameters(), 1.0); opt.step()
         if step % 500 == 0:
             gen.eval()
             with torch.no_grad():
@@ -126,8 +130,8 @@ if __name__ == "__main__":
             gen.train(); print("gen step", step, "train %.3f held-out %.3f with another clip's audio %.3f (uniform %.3f)" % (loss.item(), v, vs, math.log(K)), flush=True)
             if v < best: best, best_sd, since = v, {k: t.clone() for k, t in gen.state_dict().items()}, 0
             else: since += 1
-            if since >= 6: break
-    gen.load_state_dict(best_sd); gen.eval(); torch.save(dict(vq=vq.state_dict(), gen=gen.state_dict(), K=K, HOP=HOP, G=G, noaud=bool(os.environ.get("HEAD_NOAUD")), part=PART), OUT / (PART + "_tokens.pt"))
+            if since >= 6 and not KEEP: break
+    gen.load_state_dict(best_sd); gen.eval(); save(PART + "_tokens.pt")
     # ---- the check ----
     if PART != "head":  # speed of the part (normalized units per second, all its columns) in place of head pitch
         with torch.no_grad():
