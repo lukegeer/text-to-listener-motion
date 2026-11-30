@@ -40,10 +40,13 @@ class VQ(nn.Module):
         return s.dec((z + (q - z).detach()).transpose(1, 2)).transpose(1, 2), ids, F.mse_loss(z, q.detach())
 
 class Gen(nn.Module):
-    def __init__(s, d=384, L=6, env=False, drop=0.1, g=1):  # env: a body part's generator also gets one number per token slot, how much the head moves there; g: codes per slot, as in VQ
-        super().__init__(); s.g = g; s.env = nn.Linear(1, d) if env else None; s.tok = nn.Embedding(g * (K + 1), d); s.pos = nn.Parameter(torch.randn(1, NT * g + 1, d) * 0.02); s.aud = nn.Sequential(nn.LayerNorm(768), nn.Linear(768, d)); s.dial = nn.Linear(ND, d)
+    def __init__(s, d=384, L=6, env=False, drop=0.1, g=1, envc=None):  # env: a body part's generator also gets one number per token slot, how much the head moves there; g: codes per slot, as in VQ
+        super().__init__(); s.g = g  # envc: the head speed is divided by its mean over the clip (plus envc) first: the generator sees when the head moves, not how much; how much the part moves is the dials' job
+        if envc is not None: s.register_buffer("envc", torch.tensor(float(envc)))
+        s.env = nn.Linear(1, d) if env else None; s.tok = nn.Embedding(g * (K + 1), d); s.pos = nn.Parameter(torch.randn(1, NT * g + 1, d) * 0.02); s.aud = nn.Sequential(nn.LayerNorm(768), nn.Linear(768, d)); s.dial = nn.Linear(ND, d)
         s.enc = nn.TransformerEncoder(nn.TransformerEncoderLayer(d, 8, 4 * d, drop, "gelu", batch_first=True, norm_first=True), L); s.out = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, K))
     def forward(s, ids, aud, dials, env=None):  # ids: K means not chosen yet
+        if env is not None and hasattr(s, "envc"): env = env / (env.mean(1, keepdim=True) + s.envc)
         return s.out(s.enc(torch.cat([s.dial(dials)[:, None], s.tok(ids + (K + 1) * (torch.arange(ids.shape[1], device=ids.device) % s.g)) + (s.aud(aud) + (s.env(env) if s.env is not None else 0)).repeat_interleave(s.g, 1)], 1) + s.pos)[:, 1:])
 
 def env_of(h):  # (B,T,12) head moves -> (B,NT,1): the head's speed in each token slot, all a body part's generator sees of the head
@@ -105,7 +108,7 @@ if __name__ == "__main__":
         print("vocabulary, held-out: error %.2f mean (real moves %.2f std within a clip; degrees of pitch for the head, normalized units otherwise), speed ratio %.2f, move size kept %.2f, codes used %d of %d, perplexity %.0f" % ((pr - pg).abs().mean().item(), pr.std(1).mean().item(),
               (r.diff(dim=1).abs().mean() / x.diff(dim=1).abs().mean()).item(), (r.std(1).mean() / x.std(1).mean()).item(), int((use > 0).sum()), G * K, torch.exp(-(pp * (pp + 1e-12).log()).sum()).item()), flush=True)
     # ---- stage 2: the generator ----
-    gen = Gen(env=PART != "head", drop=float(os.environ.get("GEN_DROP", 0.1)), g=G).to(dev); opt = torch.optim.AdamW(gen.parameters(), lr=3e-4, weight_decay=0.05); CZ = CLIPZ.to(dev); best, best_sd, since = 1e9, None, 0
+    gen = Gen(env=PART != "head", drop=float(os.environ.get("GEN_DROP", 0.1)), g=G, envc=0.1 * ENV[tr].mean(1).median().item() if os.environ.get("ENV_NORM") else None).to(dev); opt = torch.optim.AdamW(gen.parameters(), lr=3e-4, weight_decay=0.05); CZ = CLIPZ.to(dev); best, best_sd, since = 1e9, None, 0
     def masked_ce(idx, g, shuffle=False):  # cross-entropy on the hidden tokens, the share hidden drawn as in sampling
         ids = IDS[idx].to(dev); hid = torch.rand(ids.shape, generator=g, device=dev) < torch.cos(math.pi / 2 * torch.rand((len(ids), 1), generator=g, device=dev)).clamp_min(1 / NT / G)
         au = aud_of(np.asarray(idx)); au = au.roll(1, 0) if shuffle else au

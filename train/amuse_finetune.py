@@ -58,6 +58,8 @@ ap.add_argument("--plan-real", action="store_true", help="with --head-plan: samp
 ap.add_argument("--plan-smooth", type=float, default=0, help="sampling: Gaussian blur along time (sigma in frames) on the generated torso and legs token plans, for softer starts and stops of the arm moves; the head plan is left alone; 0 = off")
 ap.add_argument("--head-smooth", type=float, default=0, help="sampling: the same blur on the generated head plan (sigma in frames); nods are fast, so keep it under 2; 0 = off")
 ap.add_argument("--body-w", type=float, default=0, help="sampling: dial guidance of the torso and legs token generators; 0 = the same as the head generator (HEAD_W)")
+ap.add_argument("--body-dials", type=float, default=1, help="sampling: multiply the dial vector the torso and legs token generators see by this (0 = the average listener's body, 1 = as described); the head generator and the diffuser get the dials as they are")
+ap.add_argument("--head-link", type=float, default=1, help="sampling: multiply the head speed the torso and legs token generators see by this (1 = as trained, 0 = they see a still head): how much a busy head makes a busy body")
 ap.add_argument("--torso-gain", type=float, default=1, help="sampling: multiply the generated torso plan (spine and arm moves around the clip mean) by this, smaller or larger gestures with the same timing")
 ap.add_argument("--plan-add", action="store_true", help="with --head-plan: only the head stream gets the head plan (torso and legs see the head through their links alone), and the head columns the model diffuses are the clip minus the plan (posture and fine detail); the plan is added back after sampling, so the planned moves keep their full size. Diffusion loss only, not with the losses that read the pose; sampling guidance reads the pose with the plans added")
 ap.add_argument("--torso-plan", default="", help="with --plan-add: path of torso_tokens.pt (head_tokens.py with PART=torso). The torso stream gets its own token plan the way the head stream gets the head plan; its generator sees the head only as the head's speed per token slot")
@@ -273,7 +275,7 @@ if a.head_plan:  # the head vocabulary and the head token generator, frozen
     hck = torch.load(a.head_plan, map_location=dev); PVQ, PGEN = VQ().to(dev).eval(), Gen().to(dev).eval(); PVQ.load_state_dict(hck["vq"]); PGEN.load_state_dict(hck["gen"]); PLAN_AUD = not hck.get("noaud")
     BODY = []  # (stream, columns, vocabulary, generator) of the body parts with their own token plan
     for i, (n, path) in enumerate((("torso", a.torso_plan), ("legs", a.legs_plan)), 1):
-        if path: assert a.plan_add and len(PC[n]) == (66, 54)[i - 1]; k = torch.load(path, map_location=dev); v, g = VQ(len(PC[n]), g=k.get("G", 1)).to(dev).eval(), Gen(env=True, g=k.get("G", 1)).to(dev).eval(); v.load_state_dict(k["vq"]); g.load_state_dict(k["gen"]); BODY.append((i, PC[n], v, g))
+        if path: assert a.plan_add and len(PC[n]) == (66, 54)[i - 1]; k = torch.load(path, map_location=dev); v, g = VQ(len(PC[n]), g=k.get("G", 1)).to(dev).eval(), Gen(env=True, g=k.get("G", 1), envc=k["gen"].get("envc")).to(dev).eval(); v.load_state_dict(k["vq"]); g.load_state_dict(k["gen"]); BODY.append((i, PC[n], v, g))
     PALL, PSL = HC + sum((c for _, c, _, _ in BODY), []), {0: (0, 12)}  # the columns with a plan in the order of the plan's last axis, and each stream's slice of it
     for i, c, _, _ in BODY: PSL[i] = (max(e for _, e in PSL.values()), max(e for _, e in PSL.values()) + len(c))
     for p in [q for m in [PVQ, PGEN] + [m for b in BODY for m in b[2:]] for q in m.parameters()]: p.requires_grad = False
@@ -510,7 +512,7 @@ def den_at(t):  # the denoiser for this sampling timestep: with --early, a secon
 def sample(conds, B, guidance):
     sched = ddim; sched.set_timesteps(a.steps or model.num_inference_timesteps)
     z = torch.randn((B, T, NF) if a.raw else (B, S, D), device=dev) * sched.init_noise_sigma
-    if a.head_plan and not a.plan_real: conds = list(conds); au = conds[5] if PLAN_AUD else torch.zeros(B, NT, 768, device=dev); hp = PVQ.decode(gen_tokens(PGEN, au, conds[4])); conds[8] = torch.cat([hp] + [v.decode(gen_tokens(g, au, conds[4], w=a.body_w or None, env=env_of(hp))) for _, _, v, g in BODY], -1)  # head first: the head generator draws this clip's head moves from the audio and the dials
+    if a.head_plan and not a.plan_real: conds = list(conds); au = conds[5] if PLAN_AUD else torch.zeros(B, NT, 768, device=dev); hp = PVQ.decode(gen_tokens(PGEN, au, conds[4])); conds[8] = torch.cat([hp] + [v.decode(gen_tokens(g, au, conds[4] * a.body_dials, w=a.body_w or None, env=env_of(hp) * a.head_link)) for _, _, v, g in BODY], -1)  # head first: the head generator draws this clip's head moves from the audio and the dials
     if a.torso_gain != 1 and a.head_plan and not a.plan_real and a.torso_plan: conds[8] = torch.cat([conds[8][..., :12], conds[8][..., 12:78] * a.torso_gain, conds[8][..., 78:]], -1)
     if (a.plan_smooth or a.head_smooth) and a.head_plan and not a.plan_real:
         def blur(x, sg):  # Gaussian along time, edges repeated
