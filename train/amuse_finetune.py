@@ -109,6 +109,7 @@ ap.add_argument("--spec-loss", type=float, default=0, help="x0, full body: weigh
 ap.add_argument("--burst-loss", type=float, default=0, help="x0, full body: weight of the burst loss. Per region the motion energy is taken in every half-second window of the clip, the windows are sorted from busiest to stillest, and the clean prediction's sorted list is charged for its distance from the target clip's (L1). So a clip has to be still for as long, and busy for as long and as strongly, as its target, at any times it likes. The energy floor alone was met by a steady 1.3 Hz bob of 5 to 12 degrees for the whole clip, where real head movement is a few bursts between still stretches")
 ap.add_argument("--energy-cap", type=float, default=0, help="with --energy-loss: also charge a region for moving more than this multiple of its target clip (1.1 = a band from 0.9 to 1.1); 0 = floor only. The floor alone at every noise level overshot: head and body 1.2 times real speed, nods in 58 of 96 chunks where real has 28, still frames 0.06 where real has 0.22")
 ap.add_argument("--energy-snr", type=float, default=0, help="with --energy-loss: fade the energy floor out at the noisy steps, weight min(SNR,c)/c; 0 = every noise level counts the same. With c = 5 the floor was already met in training (loss 0.00003 beside a diffusion loss of 0.05) and did nothing")
+ap.add_argument("--stats-rows", type=int, default=0, help="dial and emotion statistics from the chunks with an index below this only (0: all), so chunks added after them leave the meaning of every dial as it was")
 ap.add_argument("--frames", type=int, default=300, help="frames per chunk (300 for the 10 s listener chunks, 120 for the 4 s behavior windows)")
 a = ap.parse_args()
 if a.arch == "wide": a.raw = True; a.norm = True
@@ -454,12 +455,12 @@ if a.dial_loss or a.dial_source == "clip":
             b = np.sort(allidx[i:i + 200]); st = stats_of(feats_of(b)).cpu(); st_all[b] = st
             for j, v in zip(b, st.numpy()): per.setdefault(rows[j]["participant"], []).append(v)
     if a.dial_source == "clip":
-        S_ = st_all[allidx].numpy(); TMU, TSD = S_.mean(0), S_.std(0) + 1e-9
+        S_ = st_all[allidx].numpy(); base = allidx < (a.stats_rows or len(rows)); TMU, TSD = S_[base].mean(0), S_[base].std(0) + 1e-9
         Z_ = (S_ - TMU) / TSD
         if a.emotion:
-            E_ = EMO[allidx]; has = np.isfinite(E_[:, 0]); EMU, ESD = E_[has].mean(0), E_[has].std(0) + 1e-9; EZ = (E_ - EMU) / ESD
+            E_ = EMO[allidx]; has = np.isfinite(E_[:, 0]); EMU, ESD = E_[has & base].mean(0), E_[has & base].std(0) + 1e-9; EZ = (E_ - EMU) / ESD
             TGT[allidx] = torch.from_numpy(np.concatenate([Z_, EZ], 1)).to(dev).float(); Z_ = np.concatenate([Z_, np.nan_to_num(EZ)], 1)  # unknown emotion: dial 0, no target
-            tr_has = has & np.isin(allidx, tr_idx); X_ = np.concatenate([Z_[tr_has, :NS], np.ones((tr_has.sum(), 1))], 1)
+            tr_has = has & base & np.isin(allidx, tr_idx); X_ = np.concatenate([Z_[tr_has, :NS], np.ones((tr_has.sum(), 1))], 1)
             W_ = np.linalg.solve(X_.T @ X_ + 1.0 * np.eye(NS + 1), X_.T @ EZ[tr_has]); EW, EB = W_[:-1], W_[-1]  # ridge: motion statistics -> emotion z
             te_has = has & np.isin(allidx, te_idx); pr = Z_[te_has, :NS] @ EW + EB; r2 = 1 - ((pr - EZ[te_has]) ** 2).mean(0) / EZ[te_has].var(0)
             print("emotion dials: valence %.3f +- %.3f, arousal %.3f +- %.3f; ridge from the motion statistics, held-out R^2 valence %.3f arousal %.3f" % (EMU[0], ESD[0], EMU[1], ESD[1], r2[0], r2[1]), flush=True)

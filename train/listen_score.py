@@ -7,7 +7,7 @@ from pathlib import Path
 from scipy.spatial.transform import Rotation as R
 from scipy.signal import butter, sosfiltfilt, find_peaks, welch
 H = Path.home()
-sys.argv = [sys.argv[0], "--audio-root", str(H / "backbone/demo_models/amuse/hf/amuse-audio"), "--ft", str(H / "backbone/amuse_ft"), "--out", str(H / "backbone/amuse_ft/score_tmp"),
+sys.argv = [sys.argv[0], "--audio-root", str(H / "backbone/demo_models/amuse/hf/amuse-audio"), "--ft", os.environ.get("AMUSE_FT", str(H / "backbone/amuse_ft")), "--out", str(H / "backbone/amuse_ft/score_tmp"),
             "--arch", "wide", "--pred", "x0", "--demo", os.environ["AMUSE_CKPT"], "--demo-n", "0", "--batch", "16", "--guidance", os.environ.get("AMUSE_GUIDANCE", "2.5")]
 sys.argv += os.environ.get("AMUSE_EXTRA", "").split()
 src = open(Path(__file__).resolve().parent / "amuse_finetune.py").read().split("# ---- demo ----")[0]

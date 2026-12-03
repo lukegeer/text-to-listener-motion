@@ -14,7 +14,7 @@ for name in ("chunks_poses.npy", "frame_audio.npy"):
     a, b = (np.load(d / name, mmap_mode="r") for d in (A, B)); assert len(a) == len(ra) and len(b) == len(rb) and a.dtype == b.dtype, name
     out = np.lib.format.open_memmap(O / name, mode="w+", dtype=a.dtype, shape=(len(a) + len(b),) + a.shape[1:])
     for src, o in ((a, 0), (b, len(a))):
-        for i in range(0, len(src), 2000): out[o + i:o + i + 2000] = src[i:i + 2000]
+        for i in range(0, len(src), 2000): blk = src[i:i + 2000]; out[o + i:o + i + len(blk)] = blk
     out.flush(); del out
 fa, fb = (np.load(d / "audio_feats.npz") for d in (A, B)); np.savez(O / "audio_feats.npz", **{k: np.concatenate([fa[k], fb[k]]) for k in fa.files})
 for k in ("is_valid", "emotion_valence", "emotion_arousal"):
