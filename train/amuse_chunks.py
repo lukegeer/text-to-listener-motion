@@ -18,7 +18,7 @@ from scipy.spatial.transform import Rotation as R
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--pose", required=True); ap.add_argument("--windows", required=True); ap.add_argument("--out", required=True)
-ap.add_argument("--win", type=float, default=10.0); ap.add_argument("--hop", type=float, default=5.0); ap.add_argument("--fps", type=int, default=30)
+ap.add_argument("--kinds", default="listen,speak", help="the kinds of chunk to keep"); ap.add_argument("--win", type=float, default=10.0); ap.add_argument("--hop", type=float, default=5.0); ap.add_argument("--fps", type=int, default=30)
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
 W, H = int(a.win * a.fps), int(a.hop * a.fps)
@@ -50,7 +50,7 @@ for me, other in [p for pair in pairs for p in (pair, pair[::-1])]:
         n_valid_only += 1
         a_me, a_o = sm[s:s + W].mean(), so[s:s + W].mean()
         kind = "listen" if a_me < 0.1 and a_o > 0.5 else "speak" if a_me > 0.6 and a_o < 0.1 else None
-        if kind is None: continue
+        if kind not in a.kinds.split(","): continue
         rows.append(dict(idx=len(rows), file_id=me, participant=person(me), partner_id=other, split=split.get(person(me), "train"),
                          kind=kind, start_s=s / a.fps, me_speech=round(float(a_me), 3), partner_speech=round(float(a_o), 3)))
 print(f"{len(pairs)} pairs, {n_valid_only} fully tracked windows, kept {len(rows)}", flush=True)
