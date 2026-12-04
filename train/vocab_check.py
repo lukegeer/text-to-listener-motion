@@ -8,7 +8,9 @@ ones (20 bins of a clip's mean speed), which separates "the new clips move more"
 say". The first line per part repeats the training log's "vocabulary, held-out" numbers as a check.
 --train old|both first trains the three vocabularies with stage 1 of head_tokens.py (--steps) on the trainer's training clips, with
 both also on the second folder's, and saves them to --tokens as <part>_tokens.pt (vocabulary only, no generator). --holdout N keeps
-every Nth new person out of that training and makes those people the new set of the check. --dump <dir> writes six of the new set's
+every Nth new person out of that training and makes those people the new set of the check. --parts head,legs trains only those
+parts and reads the others from --tokens; --g head=2,legs=4 sets the codes per slot (saved: head 1, torso 8, legs 1) and --k the entries
+per vocabulary (saved: 512). --dump <dir> writes six of the new set's
 clips, from busy to quiet heads, as npz for render_npz_hq.py: the real clip under real/ and the clip said in the three vocabularies
 under the name of the --tokens folder.
 Runs on the GPU machine from hf/amuse-lpdm in the amuse env, next to head_tokens.py.
@@ -18,7 +20,9 @@ import argparse, csv, math, os, numpy as np, torch, torch.nn as nn, torch.nn.fun
 from pathlib import Path
 ap = argparse.ArgumentParser(); ap.add_argument("--ft", required=True); ap.add_argument("--new", required=True); ap.add_argument("--tokens", required=True)
 ap.add_argument("--train", default="", choices=["", "old", "both"]); ap.add_argument("--holdout", type=int, default=0); ap.add_argument("--steps", type=int, default=8000); ap.add_argument("--dump", default="")
+ap.add_argument("--parts", default="head,torso,legs"); ap.add_argument("--g", default=""); ap.add_argument("--k", type=int, default=512)
 a = ap.parse_args(); T, ND, dev = 300, 45, "cuda"; torch.set_grad_enabled(False); TOK = Path(a.tokens).expanduser(); TOK.mkdir(parents=True, exist_ok=True)
+GS = dict(head=1, torso=8, legs=1); GS.update((k, int(v)) for k, v in (kv.split("=") for kv in a.g.split(",") if kv))
 exec(open(Path(__file__).resolve().parent / "head_tokens.py").read().split("# ---- models ----")[1].split("# ---- data ----")[0])  # VQ, PC, K, HOP
 def load(d):  # a folder's poses and its listening rows, as the trainer picks them
     d = Path(d).expanduser(); rows = list(csv.DictReader(open(d / "chunks.csv")))
@@ -36,15 +40,15 @@ sp = lambda s: F.avg_pool1d((s.diff(dim=1).pow(2).mean(-1).sqrt() * 30)[:, None]
 for part in ("head", "torso", "legs"):
     C = PC[part]
     def mov(P, idx): x = (r6(P, idx)[..., C] - MU[C]) / SD[C]; m = x.mean(1, keepdim=True); return x - m, m  # the part's moves and the clip's mean pose
-    if a.train:  # stage 1 of head_tokens.py, codes per slot as the saved vocabularies
+    if a.train and part in a.parts.split(","):  # stage 1 of head_tokens.py
         X = torch.cat([mov(P, idx[i:i + 512])[0].cpu() for P, idx in ((P0, tr), (P1, ntr))[:1 + (a.train == "both")] for i in range(0, len(idx), 512)])
-        torch.manual_seed(0); G = dict(head=1, torso=8, legs=1)[part]; vq = VQ(len(C), g=G).to(dev); opt = torch.optim.AdamW(vq.parameters(), lr=3e-4)
+        torch.manual_seed(0); K, G = a.k, GS[part]; vq = VQ(len(C), g=G).to(dev); opt = torch.optim.AdamW(vq.parameters(), lr=3e-4)
         with torch.enable_grad():
             for step in range(a.steps):
                 x = X[torch.randint(0, len(X), (256,))].to(dev); rec, ids, com = vq(x); loss = F.l1_loss(rec, x) + 10 * F.l1_loss(rec.diff(dim=1), x.diff(dim=1)) + 0.25 * com; opt.zero_grad(); loss.backward(); opt.step()
                 if step % 1000 == 0: print(part, "vq step", step, "loss %.4f" % loss.item(), "on", len(X), "clips", flush=True)
         torch.save(dict(vq=vq.state_dict(), K=K, HOP=HOP, G=G, part=part), TOK / (part + "_tokens.pt")); del X
-    ck = torch.load(TOK / (part + "_tokens.pt"), map_location=dev); vq = VQ(len(C), g=ck["G"]).to(dev); vq.load_state_dict(ck["vq"]); vq.eval()
+    ck = torch.load(TOK / (part + "_tokens.pt"), map_location=dev); K = ck["K"]; vq = VQ(len(C), g=ck["G"]).to(dev); vq.load_state_dict(ck["vq"]); vq.eval()
     def sig(x, m):  # what the speed and the error are read from: head pitch in degrees (neck plus head, pitch_of in head_tokens.py), the moves themselves otherwise
         if part != "head": return x
         aa = p3d.matrix_to_axis_angle(p3d.rotation_6d_to_matrix(((x + m) * SD[C] + MU[C]).reshape(*x.shape[:2], 2, 6))); return torch.rad2deg(aa[..., 0, 0] + aa[..., 1, 0])[..., None]
