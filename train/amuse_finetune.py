@@ -162,7 +162,8 @@ train_sched = diffusers.DDPMScheduler(num_train_timesteps=nsc["num_train_timeste
                                       beta_schedule=nsc["beta_schedule"], variance_type=nsc["variance_type"], clip_sample=nsc["clip_sample"], prediction_type=PT)
 sc = model.ldm_cfg["scheduler"]
 ddim = diffusers.DDIMScheduler(num_train_timesteps=sc["num_train_timesteps"], beta_start=sc["beta_start"], beta_end=sc["beta_end"], beta_schedule=sc["beta_schedule"],
-                               set_alpha_to_one=sc["set_alpha_to_one"], steps_offset=sc["steps_offset"], prediction_type=PT)
+                               set_alpha_to_one=sc["set_alpha_to_one"], steps_offset=sc["steps_offset"], prediction_type=PT,
+                               clip_sample=not os.environ.get("AMUSE_NOCLIP"))  # diffusers clamps x0 to [-1, 1] (1 std of each feature) unless told not to; AMUSE_NOCLIP=1 is the check without it
 def target_of(f, noise): return noise if a.pred == "eps" else f
 assert not a.flow or (a.pred == "x0" and a.raw and not a.early and not a.dial_steps)
 def draw_t(B): return (torch.sigmoid(torch.randn(B, device=dev)) * 1000).clamp(1, 999) if a.flow else torch.randint(0, nsc["num_train_timesteps"], (B,), device=dev)  # training timesteps
