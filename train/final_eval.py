@@ -2,7 +2,7 @@
 """Final evaluation of the saved model at the demo's sampling recipe, for the poster and report. The 23 held-out people with at
 least 8 held-out clips, their first 8 clips, the style code zeroed. Conditions: own (each clip's own real dials), zero (every dial
 average), shuffle (each clip gets the dials of the next person's clip), text (each person's mean dials written as a description,
-read by the text model). Per condition and seed: the person's realized mean z of the 43 motion statistics against their real mean
+read by the text model), retr_own and retr_text (baseline, the training clips nearest to those dials, real motion). Per condition and seed: the person's realized mean z of the 43 motion statistics against their real mean
 (correlation across people per statistic), against the commanded one, nearest-person identification, and nods, speeds and still
 share beside the same real clips. Also the split-half real reference (a person's clips 1-4 against 5-8) and the text model's
 read-back of the written descriptions. Runs on the GPU machine from hf/amuse-lpdm in the amuse env with the env of demo_type.sh plus:
@@ -29,24 +29,33 @@ with torch.no_grad():
 real_m = [measures(x) for p in people for x in real_aa[p]]
 texts = {p: describe(trait[p]) for p in people}; ntok = {p: len(tok(texts[p])["input_ids"]) for p in people}
 with torch.no_grad(): tdials = {p: enc([texts[p]]).cpu().numpy()[0] for p in people}
-res = dict(people=people, stats=STAT_NAMES, seeds=SEEDS, real=dict(nod=float(np.mean([m["nod"] for m in real_m])), clips_with_nod=int(sum(m["nod"] > 0 for m in real_m)), clips=len(real_m),
+res = dict(people=people, stats=STAT_NAMES, seeds=SEEDS, truth=TR.tolist(), real=dict(nod=float(np.mean([m["nod"] for m in real_m])), clips_with_nod=int(sum(m["nod"] > 0 for m in real_m)), clips=len(real_m),
            still=float(np.mean([m["still"] for m in real_m]))),
            split_half=corr(np.array([own[p][:4, :NS].mean(0) for p in people]), np.array([own[p][4:, :NS].mean(0) for p in people])),
            text=dict(readback=[float(np.corrcoef(TR[:, k], np.array([tdials[p][k] for p in people]))[0, 1]) for k in range(NS)], tokens=ntok, example=texts[people[0]]), runs={})
 print("split-half real %.3f | text read-back %.3f | description tokens %d to %d (limit 512)" % (np.nanmean(res["split_half"]), np.nanmean(res["text"]["readback"]), min(ntok.values()), max(ntok.values())), flush=True)
 pitch_cos = lambda a_, b_: float(np.dot(a_ - a_.mean(), b_ - b_.mean()) / (np.linalg.norm(a_ - a_.mean()) * np.linalg.norm(b_ - b_.mean()) + 1e-9))
 draws = {}
+TRP = np.array(tr_idx); ZP = np.nan_to_num(Z[TRP])  # retrieval pool, the training clips and their measured dials
+def retrieve(d):  # per row of dials, the nearest training clip not yet taken (8 identical text rows give the 8 nearest)
+    used, out = set(), []
+    for row in np.nan_to_num(d):
+        j = next(j for j in np.argsort(np.linalg.norm(ZP - row, axis=1)) if j not in used); used.add(j); out.append(TRP[j])
+    return np.array(out)
 for cond in CONDS:
     for seed in SEEDS:
         RZ, CM, gm = [], [], []
         for k, p in enumerate(people):
-            d = dict(own=own[p], zero=np.zeros_like(own[p]), shuffle=own[nxt[p]], text=np.tile(tdials[p] * MUL, (8, 1)))[cond]
-            torch.manual_seed(seed * 1000 + k)
-            with torch.no_grad(): z, g = gen(IDX[p], d.astype(np.float32))
+            d = dict(own=own[p], zero=np.zeros_like(own[p]), shuffle=own[nxt[p]], text=np.tile(tdials[p] * MUL, (8, 1)), retr_own=own[p], retr_text=np.tile(tdials[p] * MUL, (8, 1)))[cond]
+            if cond.startswith("retr"):  # baseline, real training motion with the nearest dials instead of generated motion
+                with torch.no_grad(): z = feats_of(retrieve(d)); g = to_aa(z)
+            else:
+                torch.manual_seed(seed * 1000 + k)
+                with torch.no_grad(): z, g = gen(IDX[p], d.astype(np.float32))
             RZ.append(zstats(z).mean(0)); CM.append(d[:, :NS].mean(0)); gm += [measures(x) for x in g]
             if cond == "own" and seed in SEEDS[:2]: draws.setdefault(seed, []).extend(head_pitch(x) for x in g)
         RZ, CM = np.array(RZ), np.array(CM); m = lambda key: float(np.mean([x[key] for x in gm]))
-        r = dict(vs_truth=corr(TR, RZ), vs_commanded=corr(CM, RZ) if cond != "zero" else None, ident_truth=ident(RZ, TR), ident_commanded=ident(RZ, CM) if cond != "zero" else None,
+        r = dict(per_person=RZ.tolist(), vs_truth=corr(TR, RZ), vs_commanded=corr(CM, RZ) if cond != "zero" else None, ident_truth=ident(RZ, TR), ident_commanded=ident(RZ, CM) if cond != "zero" else None,
                  nod=m("nod"), clips_with_nod=int(sum(x["nod"] > 0 for x in gm)), head_speed_ratio=m("head_speed") / float(np.mean([x["head_speed"] for x in real_m])),
                  body_speed_ratio=m("body_speed") / float(np.mean([x["body_speed"] for x in real_m])), still=m("still"))
         res["runs"]["%s_%d" % (cond, seed)] = r
