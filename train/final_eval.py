@@ -10,7 +10,7 @@ read-back of the written descriptions. Runs on the GPU machine from hf/amuse-lpd
 Writes AMUSE_OUT/<tag>.json and prints a summary line per condition."""
 import os, json
 from pathlib import Path
-TD = open(Path(__file__).resolve().parent / "text_dials.py").read()
+TD = open(Path(__file__).resolve().parent / "text_dials.py").read().replace("max_length=256", "max_length=512")  # the full 45-dial descriptions run 280 to 320 tokens
 exec(compile(TD.split("enc = Enc().to(dev)")[0], "text_dials_head", "exec"))  # data, model, phrasings, the Enc class, listen_score's measures
 enc = Enc().to(dev); enc.load_state_dict(torch.load(os.environ["AMUSE_TEXT"], map_location=dev)["enc"]); enc.eval()
 exec(compile("def zstats" + TD.split("def zstats")[1].split("by_p = {}")[0], "text_dials_gen", "exec"))  # zstats, gen
@@ -33,7 +33,7 @@ res = dict(people=people, stats=STAT_NAMES, seeds=SEEDS, real=dict(nod=float(np.
            still=float(np.mean([m["still"] for m in real_m]))),
            split_half=corr(np.array([own[p][:4, :NS].mean(0) for p in people]), np.array([own[p][4:, :NS].mean(0) for p in people])),
            text=dict(readback=[float(np.corrcoef(TR[:, k], np.array([tdials[p][k] for p in people]))[0, 1]) for k in range(NS)], tokens=ntok, example=texts[people[0]]), runs={})
-print("split-half real %.3f | text read-back %.3f | description tokens %d to %d (limit 256)" % (np.nanmean(res["split_half"]), np.nanmean(res["text"]["readback"]), min(ntok.values()), max(ntok.values())), flush=True)
+print("split-half real %.3f | text read-back %.3f | description tokens %d to %d (limit 512)" % (np.nanmean(res["split_half"]), np.nanmean(res["text"]["readback"]), min(ntok.values()), max(ntok.values())), flush=True)
 pitch_cos = lambda a_, b_: float(np.dot(a_ - a_.mean(), b_ - b_.mean()) / (np.linalg.norm(a_ - a_.mean()) * np.linalg.norm(b_ - b_.mean()) + 1e-9))
 draws = {}
 for cond in CONDS:
