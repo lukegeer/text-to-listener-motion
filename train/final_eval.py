@@ -2,7 +2,8 @@
 """Final evaluation of the saved model at the demo's sampling recipe, for the poster and report. The 23 held-out people with at
 least 8 held-out clips, their first 8 clips, the style code zeroed. Conditions: own (each clip's own real dials), zero (every dial
 average), shuffle (each clip gets the dials of the next person's clip), text (each person's mean dials written as a description,
-read by the text model), retr_own and retr_text (baseline, the training clips nearest to those dials, real motion). Per condition and seed: the person's realized mean z of the 43 motion statistics against their real mean
+read by the text model), retr_own and retr_text (baseline, the training clips nearest to those dials, real motion), sync (each clip's own dials with
+its own partner audio and with the next person's audio, same noise, head and body speed over time correlated with the real listener's). Per condition and seed: the person's realized mean z of the 43 motion statistics against their real mean
 (correlation across people per statistic), against the commanded one, nearest-person identification, and nods, speeds and still
 share beside the same real clips. Also the split-half real reference (a person's clips 1-4 against 5-8) and the text model's
 read-back of the written descriptions. Runs on the GPU machine from hf/amuse-lpdm in the amuse env with the env of demo_type.sh plus:
@@ -42,7 +43,7 @@ def retrieve(d):  # per row of dials, the nearest training clip not yet taken (8
     for row in np.nan_to_num(d):
         j = next(j for j in np.argsort(np.linalg.norm(ZP - row, axis=1)) if j not in used); used.add(j); out.append(TRP[j])
     return np.array(out)
-for cond in CONDS:
+for cond in [c for c in CONDS if c != "sync"]:
     for seed in SEEDS:
         RZ, CM, gm = [], [], []
         for k, p in enumerate(people):
@@ -62,6 +63,24 @@ for cond in CONDS:
         print("%s seed %d: vs truth %.3f, vs commanded %s, ident %.2f (chance %.2f), nods %.2f, clips with a nod %d of %d (real %d), head speed %.2f, body speed %.2f, still %.2f (real %.2f)" % (
             cond, seed, np.nanmean(r["vs_truth"]), "%.3f" % np.nanmean(r["vs_commanded"]) if r["vs_commanded"] else "-", r["ident_truth"], 1 / len(people), r["nod"], r["clips_with_nod"], len(gm),
             res["real"]["clips_with_nod"], r["head_speed_ratio"], r["body_speed_ratio"], r["still"], res["real"]["still"]), flush=True)
+env = lambda v: np.convolve(v, np.ones(15) / 15, "valid")  # speed over time, smoothed over 0.5 s, no padded ends
+heads = lambda aa: env((speed(aa, 15) + speed(aa, 12))[:, 0]); bodys = lambda aa: env(speed(aa, slice(1, 22)).mean(1))
+tcorr = lambda x, y: float(np.corrcoef(x, y)[0, 1])
+if "sync" in CONDS:  # does the motion follow the partner's speech in time: same dials and noise, own audio against another clip's audio
+    res["sync"] = {}
+    for seed in SEEDS:
+        out = {k: [] for k in ("matched_head", "matched_body", "mismatched_head", "mismatched_body", "gen_gen_head", "gen_gen_body")}
+        for k, p in enumerate(people):
+            gs = []
+            for src in (IDX[p], IDX[nxt[p]]):
+                torch.manual_seed(seed * 1000 + k)
+                with torch.no_grad(): gs.append(gen(src, own[p].astype(np.float32))[1])
+            for x, y, w in zip(real_aa[p], *gs):
+                for part, f in (("head", heads), ("body", bodys)):
+                    out["matched_" + part].append(tcorr(f(x), f(y))); out["mismatched_" + part].append(tcorr(f(x), f(w))); out["gen_gen_" + part].append(tcorr(f(y), f(w)))
+        res["sync"][str(seed)] = out
+        print("sync seed %d: head over time vs the real listener, own audio %.3f, other audio %.3f (the two generations %.3f); body %.3f, %.3f (%.3f)" % (
+            seed, *[np.nanmean(out[k]) for k in ("matched_head", "mismatched_head", "gen_gen_head", "matched_body", "mismatched_body", "gen_gen_body")]), flush=True)
 if len(draws) == 2:  # how alike two draws of one clip are (head pitch over time), beside two real clips of the same person
     res["draw_similarity"] = float(np.mean([abs(pitch_cos(x, y)) for x, y in zip(draws[SEEDS[0]], draws[SEEDS[1]])]))
     res["real_same_person_similarity"] = float(np.mean([abs(pitch_cos(head_pitch(real_aa[p][i]), head_pitch(real_aa[p][i + 1]))) for p in people for i in range(0, 8, 2)]))
