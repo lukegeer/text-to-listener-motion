@@ -12,7 +12,7 @@ Class project for Multimodal Understanding and Generation, Johns Hopkins Univers
 2. For each body part (head, torso with arms and hands, legs with root) a VQ autoencoder learns a vocabulary of 512 motion pieces, one code per 5 frames. A masked transformer (MaskGIT style, 6 layers, 384 wide) predicts the 60 codes of a clip from the dials and the partner's wav2vec 2.0 features. The head plan is made first and its speed is passed to the other two parts.
 3. A diffusion transformer with three streams (head, torso, legs, 8 layers, 512 wide each) generates the full 300-frame motion on top of the decoded plans. The streams read each other at every layer. It is conditioned on the dials and on AMUSE's audio vectors, predicts the clean motion, and is trained with a min-SNR loss weight. Sampling uses 16 DDIM steps, with a small gradient step at each one that pulls the 7 posture dials toward their targets.
 
-The early approach, a language model that wrote words and named behavior tokens, is in [early/](early/) with a note on why we moved away from it.
+The first approach, from September to early November, was a language model (Qwen3.5 with LoRA) that wrote a person's turn as words and named behavior tokens (NOD, TOUCH_FACE) labeled from the skeletons. The labels recovered from the skeleton stayed unreliable (most categories near chance against the human annotations), and a token could only pick a pre-made clip, so we moved to generating the motion itself. That code is in the history, last in commit 0cc7801.
 
 ## Data
 
@@ -37,24 +37,26 @@ The motion follows the dials and not the audio it was paired with. It still move
 
 | Folder | What is in it |
 |---|---|
-| `train/` | The final model and its checks. `amuse_finetune.py` is the diffusion trainer and sampler, `head_tokens.py` the per-part VQ autoencoders and masked transformers, `text_dials.py` the description encoder, `final_eval.py` the evaluation above, `demo_type.py` and `demo_page.py` the typing demo. `README.md` there is the training log. |
-| `lib/` | Seamless loading helpers and the figure style |
-| `early/` | The first approach (language model with behavior tokens), kept as it was |
+| `data/` | Download the Seamless recordings, cut the listening clips, join the two downloads, compute the AMUSE and wav2vec 2.0 audio features |
+| `model/` | `text_dials.py` the description encoder, `head_tokens.py` the per-part VQ autoencoders and masked transformers, `amuse_finetune.py` the diffusion trainer and sampler, `listen_score.py` the dial measures the others load |
+| `eval/` | `final_eval.py` the evaluation above, `vocab_check.py` how much movement each vocabulary keeps, `same_check.py` how alike the clips of one description are |
+| `demo/` | The typing demo. `demo_type.py` serves the page on the GPU machine, `demo_page.py` relays it to a laptop over ssh (host alias `gpu`), `render_npz_hq.py` renders the clips |
+| `docs/` | The report, the poster, and `training_log.md`, the notes kept while training |
 
 ## Running
 
-The diffusion code builds on [AMUSE](https://github.com/kiranchhatre/amuse) (Chhatre et al., CVPR 2024) for its audio encoder and runs inside AMUSE's conda environment, from its `hf/amuse-lpdm` folder, with the scripts in `train/` copied next to it. We trained on one RTX 5090 (32 GB).
+The diffusion code builds on [AMUSE](https://github.com/kiranchhatre/amuse) (Chhatre et al., CVPR 2024) for its audio encoder and runs inside AMUSE's conda environment, from its `hf/amuse-lpdm` folder. Run each script from that folder with its path in this repo, for example `python ~/text-to-listener-motion/eval/final_eval.py`. `<smplx>` is a folder with the SMPL-X body model. Rendering uses EMAGE's PantoMatrix tools, found through `PANTOMATRIX`. We trained on one RTX 5090 (32 GB).
 
 Sample and evaluate with trained weights (`<w>` is the folder holding them, the weights are not in this repo):
 
 ```
-B="--parts all --persona --persona-mode dials --dial-source clip --trait-stats --emotion --pose-stats --style-code 8 --event-stats --side-stats"
+B="--parts all --persona --persona-mode dials --dial-source clip --trait-stats --emotion --pose-stats --style-code 8 --event-stats --side-stats --smplx <smplx>/SMPLX_NEUTRAL.npz"
 HP="--head-plan <w>/head_tokens.pt --plan-add --torso-plan <w>/torso_tokens.pt --legs-plan <w>/legs_tokens.pt"
 AMUSE_MUL="dict(reach=0.4)" TOK_STEPS=36 HEAD_W=3 AMUSE_CKPT=<w>/last.pt AMUSE_TEXT=<w>/text_dials.pt AMUSE_GUIDANCE=1 AMUSE_OUT=<out> \
 AMUSE_EXTRA="$B --streams --snr-floor 1 $HP --steps 16 --code-zero --dial-guide 0.5 --dial-guide-pose --dial-guide-pen 3000 --head-link 0.5 --plan-smooth 3" \
-EVAL_SEEDS=0,1,2 EVAL_CONDS=own,zero,shuffle,text EVAL_TAG=final python final_eval.py
+EVAL_SEEDS=0,1,2 EVAL_CONDS=own,zero,shuffle,text EVAL_TAG=final python <repo>/eval/final_eval.py
 ```
 
-The same environment with `python demo_type.py` starts the typing demo, where a typed description becomes four rendered clips.
+The same environment with `python <repo>/demo/demo_type.py` starts the typing demo, where a typed description becomes four rendered clips.
 
-The final weights were trained in stages, each starting from the one before. Whole-body diffusion came first, then the dials, the posture and event dials, the split into three streams, the token plans, and last 8 epochs on all 38,193 clips. The commands for each stage are in `train/README.md` and in the docstrings of the scripts.
+The final weights were trained in stages, each starting from the one before. Whole-body diffusion came first, then the dials, the posture and event dials, the split into three streams, the token plans, and last 8 epochs on all 38,193 clips. The commands for each stage are in `docs/training_log.md` and in the docstrings of the scripts.
