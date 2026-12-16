@@ -1,0 +1,60 @@
+# Text-to-listener motion
+
+Generates 10 seconds of full-body listening motion from the partner's speech and a typed description of the listener, for example "A restless, fidgety listener. The body never stops moving. Few nods."
+
+Class project for Multimodal Understanding and Generation, Johns Hopkins University, Fall 2026. The write-up is in [docs/report.pdf](docs/report.pdf) and the poster in [docs/poster.pdf](docs/poster.pdf).
+
+![Method](docs/method.png)
+
+## Method
+
+1. A fine-tuned MPNet sentence encoder turns the description into 45 dials, each a z-score of something we can measure on a clip (nod rate, hand speed, stillness, lean, hands together, mood). Training descriptions are written from templates on each clip's real dial values.
+2. For each body part (head, torso with arms and hands, legs with root) a VQ autoencoder learns a vocabulary of 512 motion pieces, one code per 5 frames. A masked transformer (MaskGIT style, 6 layers, 384 wide) predicts the 60 codes of a clip from the dials and the partner's wav2vec 2.0 features. The head plan is made first and its speed is passed to the other two parts.
+3. A diffusion transformer with three streams (head, torso, legs, 8 layers, 512 wide each) generates the full 300-frame motion on top of the decoded plans. The streams read each other at every layer. It is conditioned on the dials and on AMUSE's audio vectors, predicts the clean motion, and is trained with a min-SNR loss weight. Sampling uses 16 DDIM steps, with a small gradient step at each one that pulls the 7 posture dials toward their targets.
+
+The early approach, a language model that wrote words and named behavior tokens, is in [early/](early/) with a note on why we moved away from it.
+
+## Data
+
+Seamless Interaction (Meta), face-to-face conversations with tracked SMPL-X body pose. We cut 10 s windows where a person is listening. The plan generators and the last diffusion stage train on 38,193 clips from 694 people, and the description encoder on 7,207 of them. Evaluation uses 26 people who are never seen in training. The data is streamed from Hugging Face and not stored in this repo.
+
+## Results
+
+23 held-out people, 8 clips each, three seeds. Correlation is the mean over 36 dials of the correlation across people between the generated and the real dial values, with a 95% interval over resampled people. Identified is the share of people whose nearest real person is themselves (chance 4%).
+
+| Condition | Correlation | Identified | Nods per clip | Still share | Body speed |
+|---|---|---|---|---|---|
+| Real clips | | | 0.59 | 0.14 | 1.00 |
+| Real dials | 0.76 (0.69 to 0.80) | 52% | 0.45 | 0.29 | 0.57 |
+| Typed description | 0.67 (0.58 to 0.73) | 46% | 0.35 | 0.25 | 0.57 |
+| No dials | 0.10 (−0.01 to 0.24) | 4% | 0.14 | 0.81 | 0.28 |
+| Swapped dials, scored against the dial owner | 0.75 (0.69 to 0.78) | 45% | 0.41 | 0.30 | 0.56 |
+| Swapped dials, scored against the audio's person | −0.02 (−0.15 to 0.12) | 1% | | | |
+
+The motion follows the dials and not the audio it was paired with. It still moves less than real listeners and barely follows the timing of the partner's speech. Both are discussed in the report.
+
+## Code
+
+| Folder | What is in it |
+|---|---|
+| `train/` | The final model and its checks. `amuse_finetune.py` is the diffusion trainer and sampler, `head_tokens.py` the per-part VQ autoencoders and masked transformers, `text_dials.py` the description encoder, `final_eval.py` the evaluation above, `demo_type.py` and `demo_page.py` the typing demo. `README.md` there is the training log. |
+| `lib/` | Seamless loading helpers and the figure style |
+| `early/` | The first approach (language model with behavior tokens), kept as it was |
+
+## Running
+
+The diffusion code builds on [AMUSE](https://github.com/kiranchhatre/amuse) (Chhatre et al., CVPR 2024) for its audio encoder and runs inside AMUSE's conda environment, from its `hf/amuse-lpdm` folder, with the scripts in `train/` copied next to it. We trained on one RTX 5090 (32 GB).
+
+Sample and evaluate with trained weights (`<w>` is the folder holding them, the weights are not in this repo):
+
+```
+B="--parts all --persona --persona-mode dials --dial-source clip --trait-stats --emotion --pose-stats --style-code 8 --event-stats --side-stats"
+HP="--head-plan <w>/head_tokens.pt --plan-add --torso-plan <w>/torso_tokens.pt --legs-plan <w>/legs_tokens.pt"
+AMUSE_MUL="dict(reach=0.4)" TOK_STEPS=36 HEAD_W=3 AMUSE_CKPT=<w>/last.pt AMUSE_TEXT=<w>/text_dials.pt AMUSE_GUIDANCE=1 AMUSE_OUT=<out> \
+AMUSE_EXTRA="$B --streams --snr-floor 1 $HP --steps 16 --code-zero --dial-guide 0.5 --dial-guide-pose --dial-guide-pen 3000 --head-link 0.5 --plan-smooth 3" \
+EVAL_SEEDS=0,1,2 EVAL_CONDS=own,zero,shuffle,text EVAL_TAG=final python final_eval.py
+```
+
+The same environment with `python demo_type.py` starts the typing demo, where a typed description becomes four rendered clips.
+
+The final weights were trained in stages, each starting from the one before. Whole-body diffusion came first, then the dials, the posture and event dials, the split into three streams, the token plans, and last 8 epochs on all 38,193 clips. The commands for each stage are in `train/README.md` and in the docstrings of the scripts.
