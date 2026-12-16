@@ -2,6 +2,18 @@
 
 Generates 10 seconds of full-body listening motion from the partner's speech and a typed description of the listener, for example "A restless, fidgety listener. The body never stops moving. Few nods."
 
+![Sample](docs/sample.gif)
+
+Top left is the real listener. The other five panels are generated on the same 10 s of partner speech from these descriptions, in order:
+
+1. "A calm listener who sits very still with the hands clasped in the lap, looking down, and seems a bit down."
+2. "A very cheerful, enthusiastic listener who nods a lot and makes big, reaching gestures with the hands."
+3. "Barely reacts. Almost no head movement, very still, neutral in mood."
+4. "A very open, relaxed listener leaning far back with the elbows wide and the hands far apart, looking straight ahead."
+5. "A restless, fidgety listener. The body never stops moving. The hands never settle. Few nods."
+
+Full resolution video in [docs/sample.mp4](docs/sample.mp4).
+
 Class project for Multimodal Understanding and Generation, Johns Hopkins University, Fall 2026. The write-up is in [docs/report.pdf](docs/report.pdf) and the poster in [docs/poster.pdf](docs/poster.pdf).
 
 ![Method](docs/method.png)
