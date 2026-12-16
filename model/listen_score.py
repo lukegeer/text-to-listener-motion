@@ -1,5 +1,5 @@
 """Score a listener diffuser checkpoint for the research program: nod rate on 96 spread held-out chunks plus the motion
-guards, real beside generated. Runs on the GPU machine from hf/amuse-lpdm in the amuse env, next to amuse_finetune.py.
+guards, real beside generated. Runs on the GPU machine from hf/amuse-lpdm in the amuse env, next to diffusion.py.
     AMUSE_CKPT=<ckpt.pt> AMUSE_EXTRA="<extra trainer flags>" AMUSE_GUIDANCE=2.5 python listen_score.py
 Prints one json line and SCORE_DONE."""
 import json, os, sys, numpy as np, torch
@@ -10,8 +10,8 @@ H = Path.home()
 sys.argv = [sys.argv[0], "--audio-root", str(H / "backbone/demo_models/amuse/hf/amuse-audio"), "--ft", os.environ.get("AMUSE_FT", str(H / "backbone/amuse_ft")), "--out", str(H / "backbone/amuse_ft/score_tmp"),
             "--arch", "wide", "--pred", "x0", "--demo", os.environ["AMUSE_CKPT"], "--demo-n", "0", "--batch", "16", "--guidance", os.environ.get("AMUSE_GUIDANCE", "2.5")]
 sys.argv += os.environ.get("AMUSE_EXTRA", "").split()
-src = open(Path(__file__).resolve().parents[1] / "model" / "amuse_finetune.py").read().split("# ---- demo ----")[0]
-exec(compile(src, "amuse_finetune_head", "exec"))
+src = open(Path(__file__).resolve().parents[1] / "model" / "diffusion.py").read().split("# ---- demo ----")[0]
+exec(compile(src, "diffusion_head", "exec"))
 torch.set_grad_enabled(False); torch.manual_seed(0)
 ck = torch.load(a.demo); den.load_state_dict(ck["denoiser"]); den.eval()
 SOS = butter(2, [1.0, 4.0], btype="band", fs=30, output="sos")

@@ -30,7 +30,7 @@ fresh = sorted({r["participant"] for r in R1} - {r["participant"] for r in R0}) 
 held = set(fresh[::a.holdout]) if a.holdout else set(fresh); RN = [r for r in R1 if r["participant"] in held]; nw = ix(RN)  # the new set of the check
 ntr = ix([r for r in R1 if not a.holdout or r["participant"] not in held])  # the second folder's clips a new vocabulary trains on
 print("new folder: %d listening clips, %d people, %d of them new people; the check's new set %d clips of %d people; --train both adds %d clips" % (len(R1), len({r["participant"] for r in R1}), len(fresh), len(nw), len(held), len(ntr)), flush=True)
-def r6(P, idx): return p3d.matrix_to_rotation_6d(p3d.axis_angle_to_matrix(torch.from_numpy(np.ascontiguousarray(P[idx])).to(dev).float())).reshape(len(idx), T, 330)  # raw_feats_of in amuse_finetune.py without the constant root
+def r6(P, idx): return p3d.matrix_to_rotation_6d(p3d.axis_angle_to_matrix(torch.from_numpy(np.ascontiguousarray(P[idx])).to(dev).float())).reshape(len(idx), T, 330)  # raw_feats_of in diffusion.py without the constant root
 fs = torch.cat([r6(P0, tr[i:i + 200]) for i in range(0, 2000, 200)]).reshape(-1, 330); MU, SD = fs.mean(0), fs.std(0); SD = torch.where(SD < 1e-4, torch.ones_like(SD), SD.clamp(min=0.01)); del fs  # the trainer's normalization
 sp = lambda s: F.avg_pool1d((s.diff(dim=1).pow(2).mean(-1).sqrt() * 30)[:, None], 5, 1, 2)[:, 0]
 for part in ("head", "torso", "legs"):

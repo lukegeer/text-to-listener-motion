@@ -1,14 +1,19 @@
-"""Fine-tune AMUSE's motion VAE and latent denoiser on Seamless chunks (listener by default).
+"""The diffusion model for listener motion, trainer and sampler.
 
-Same recipe as AMUSE's own LPDM training: feature reconstruction + KL on the VAE, epsilon prediction on the detached
-latent for the denoiser, all weights trainable, AdamW. Two additions: `--latent-tokens N` grows the VAE summary from one
-token per 10 s to N (the pretrained token is copied N times), and `--cond-drop p` zeroes each audio condition group with
-probability p so the denoiser can be sampled with classifier-free guidance. Their joint loss is off for SMPL-X data in
-their config too, and their "gen" term carried no gradient, so neither is here.
+The final model (`--arch wide --streams`) is our own pre-norm transformer over the 300 frames of a clip, trained from scratch
+in the style of MDM (Tevet et al., 2023). It predicts the clean clip from the noisy one (`--pred x0`), with prefix tokens for
+the diffusion step, AMUSE's three audio vectors (content, emotion, style), the 45 dials and a style code. With `--streams` the
+body is three streams (head, torso, legs) that read each other at every layer, and with `--head-plan`, `--torso-plan` and
+`--legs-plan` each stream diffuses what its decoded token plan (model/head_tokens.py) leaves out. The loss is weighted by
+min-SNR (`--min-snr`, `--snr-floor`) and sampling uses DDIM. From AMUSE (Chhatre et al., 2024) it takes only the frozen audio
+encoder, the noise schedule and the code environment.
 
-Runs on the GPU machine inside the amuse conda env from hf/amuse-lpdm:
-    python amuse_finetune.py --audio-root <amuse-audio> --ft <dir with chunks.csv, chunks_poses.npy, audio_feats.npz> --out <run dir>
-    python amuse_finetune.py ... --demo <checkpoint.pt> --guidance 2.5     # generate for test chunks, write npz for render_npz.py
+`--arch amuse` is the first attempt, fine-tuning AMUSE's own motion VAE and latent denoiser. Its one latent per 10 s averaged
+the head motion away, so it was replaced by the model above. It is kept as an option.
+
+Runs on the GPU machine inside the amuse conda env, from AMUSE's hf/amuse-lpdm:
+    python <repo>/model/diffusion.py --audio-root <amuse-audio> --ft <dir with chunks.csv, chunks_poses.npy, audio_feats.npz> --out <run dir> --arch wide ...
+    python <repo>/model/diffusion.py ... --demo <checkpoint.pt>     # generate for test chunks, write npz for rendering
 """
 import argparse, copy, csv, json, os, sys, time
 from pathlib import Path

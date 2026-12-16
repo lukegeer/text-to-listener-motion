@@ -38,7 +38,7 @@ The motion follows the dials and not the audio it was paired with. It still move
 | Folder | What is in it |
 |---|---|
 | `data/` | Download the Seamless recordings, cut the listening clips, join the two downloads, compute the AMUSE and wav2vec 2.0 audio features |
-| `model/` | `text_dials.py` the description encoder, `head_tokens.py` the per-part VQ autoencoders and masked transformers, `amuse_finetune.py` the diffusion trainer and sampler, `listen_score.py` the dial measures the others load |
+| `model/` | `text_dials.py` the description encoder, `head_tokens.py` the per-part VQ autoencoders and masked transformers, `diffusion.py` the diffusion trainer and sampler, `listen_score.py` the dial measures the others load |
 | `eval/` | `final_eval.py` the evaluation above, `vocab_check.py` how much movement each vocabulary keeps, `same_check.py` how alike the clips of one description are |
 | `demo/` | The typing demo. `demo_type.py` serves the page on the GPU machine, `demo_page.py` relays it to a laptop over ssh (host alias `gpu`), `render_npz_hq.py` renders the clips |
 | `docs/` | The report, the poster, and `training_log.md`, the notes kept while training |

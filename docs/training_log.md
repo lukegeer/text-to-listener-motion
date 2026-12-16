@@ -11,11 +11,11 @@ rsync -a ~/Documents/research/backbone_data/amuse_ft/chunks.csv ~/Documents/rese
 # GPU machine: partner audio (dl_audio.sh in ~/backbone/amuse_ft, 16 kHz mono), audio conditions, fine-tune
 cd ~/backbone/demo_models/amuse/hf/amuse-lpdm
 ~/miniconda3/envs/amuse/bin/python amuse_audio_feats.py ~/backbone/demo_models/amuse/hf/amuse-audio ~/backbone/amuse_ft
-~/miniconda3/envs/amuse/bin/python amuse_finetune.py --audio-root ~/backbone/demo_models/amuse/hf/amuse-audio --ft ~/backbone/amuse_ft --out ~/backbone/amuse_ft/runs/listen_tok10 --latent-tokens 10 --epochs 100
+~/miniconda3/envs/amuse/bin/python diffusion.py --audio-root ~/backbone/demo_models/amuse/hf/amuse-audio --ft ~/backbone/amuse_ft --out ~/backbone/amuse_ft/runs/listen_tok10 --latent-tokens 10 --epochs 100
 ```
 - Speed: 0.23 s per step of 32 chunks, 225 steps per epoch, about 1 min per epoch with the eval on a 5090 shared with another job.
 - Before training (held-out listen chunks, ten tokens): reconstruction MSE 0.048, joint error 22 deg, head-speed correlation 0.02. The eval line in log.jsonl has the same fields per epoch.
-- Demo: `amuse_finetune.py ... --demo ~/backbone/amuse_ft/runs/listen_tok10/last.pt --guidance 2.5 --out <dir>` writes `<file>_<start>_{gt,rec,gen}.npz`; render with `~/backbone/demo_models/render_npz.py`.
+- Demo: `diffusion.py ... --demo ~/backbone/amuse_ft/runs/listen_tok10/last.pt --guidance 2.5 --out <dir>` writes `<file>_<start>_{gt,rec,gen}.npz`; render with `~/backbone/demo_models/render_npz.py`.
 
 ### Raw-pose listener diffuser and persona dials (2026-11-15/16)
 
@@ -38,8 +38,8 @@ The person token steals the job (dials weak, output sluggish at two thirds of re
 
 ```
 # wide listener, then dials-only persona resumed from it (watchers run_wide.sh / run_persona_dials.sh in ~/backbone/amuse_ft on the GPU machine)
-python amuse_finetune.py --audio-root <amuse-audio> --ft ~/backbone/amuse_ft --out runs/wide --arch wide --pred x0 --epochs 300 --batch 16
-python amuse_finetune.py ... --out runs/persona_dials --arch wide --persona --persona-mode dials --pred x0 --epochs 300 --batch 16 --resume runs/wide/epoch159.pt
+python diffusion.py --audio-root <amuse-audio> --ft ~/backbone/amuse_ft --out runs/wide --arch wide --pred x0 --epochs 300 --batch 16
+python diffusion.py ... --out runs/persona_dials --arch wide --persona --persona-mode dials --pred x0 --epochs 300 --batch 16 --resume runs/wide/epoch159.pt
 python persona_eval.py runs/persona_dials/epoch289.pt persona out.json dials; python dial_guide.py runs/persona_dials/epoch289.pt dials
 ```
 
@@ -52,7 +52,7 @@ python persona_eval.py runs/persona_dials/epoch289.pt persona out.json dials; py
 diffuse on the Seamless 3P-V sentences ("The participant raised their right hand over their head and stood still.") instead of audio. `amuse_text_windows.py` cuts a 4 s window (120 frames) centered on each annotated moment, every frame tracked: 4,566 windows (3,638 train / 928 test by people, 193 people, 247 of them the face-only "still" rows). `amuse_text_feats.py` embeds each sentence with MiniLM (384-d). `--text --frames 120 --kinds annotated,still` trains the wide denoiser with a text token plus the dials token (zeros for the 91 people without listener dials), resumed from the wide listener epoch 160, batch 32, 6 s per epoch. Watcher `run_text.sh`, checks `text_eval.py` via `eval_text_when_done.sh` (held-out loss with real, no, shuffled sentence; behavior measures on generated clips with and without each category, real beside generated), log in `~/backbone/amuse_ft/persona_eval/text_eval.log`.
 
 ```
-python amuse_finetune.py --audio-root <amuse-audio> --ft ~/backbone/amuse_text --out runs/text --arch wide --persona --persona-mode dials --text --frames 120 --kinds annotated,still --pred x0 --epochs 560 --batch 32 --resume runs/wide/epoch159.pt
+python diffusion.py --audio-root <amuse-audio> --ft ~/backbone/amuse_text --out runs/text --arch wide --persona --persona-mode dials --text --frames 120 --kinds annotated,still --pred x0 --epochs 560 --batch 32 --resume runs/wide/epoch159.pt
 AMUSE_CKPT=runs/text/epochNNN.pt python text_eval.py
 ```
 

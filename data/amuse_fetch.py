@@ -6,7 +6,7 @@ neither on disk, no held-out person, at most --cap new recordings per person, sh
 
     uv run --no-project python train/amuse_fetch.py --pick --cap 8 --out ~/Documents/research/backbone_data/amuse_more
 
-Fetch, on the GPU machine: every file of every listed recording into the layout amuse_chunks.py and amuse_finetune.py read
+Fetch, on the GPU machine: every file of every listed recording into the layout amuse_chunks.py and diffusion.py read
 (pose/<file_id>/, movement/<feature>/, audio16k/), skipping what is there, so a rerun picks up what failed. ffmpeg
 converts the wav from its URL, the 48 kHz original never lands on disk. One line per recording in fetch_log.csv.
 
