@@ -8,7 +8,7 @@ raw fragment text, free video caption where present, a random other human senten
 tables/category.csv (the composed category against the human labels, any-of match, per label precision and recall, plus
 the rule labels' any-of match), tables/kinds.csv (kind and intent counts), figures/judge.png/pdf, and sheet.html (human
 sentence, composed sentence, fragment text, words, scores) for reading.
-    uv run analyses/score_anchors.py --dir ../docs/reports/2026-10-18-motion-fragments/moments/ --out ../docs/reports/2026-10-18-anchors/moments/
+    uv run early/score_anchors.py --dir ../docs/reports/2026-10-18-motion-fragments/moments/ --out ../docs/reports/2026-10-18-anchors/moments/
 """
 import argparse, collections, csv, html, json, subprocess, sys, time
 from pathlib import Path

@@ -10,7 +10,7 @@ positions: top-1 among all head tokens with a 95% bootstrap interval over people
 the greedy prediction, and top-1 on the moving steps with the most-common-movement floor. Also precision and recall per token,
 overall and while listening. Writes breakdown.csv and per_type.csv under --out.
 
-    uv run analyses/head_breakdown.py --score <score dir> --out <report dir>/tables
+    uv run early/head_breakdown.py --score <score dir> --out <report dir>/tables
 """
 import argparse, collections, csv, json, sys
 from pathlib import Path

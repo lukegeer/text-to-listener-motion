@@ -25,9 +25,9 @@ and the match among the labeled test units. The best (method, features, k) by te
 mixing, then fewer unspecified entries) writes <units-dir>/units_clusters_<method>_k<k>.csv in
 cluster_codebook's columns for build_corpus.py --codebook.
 
-    uv run analyses/cluster_methods.py --part head --ks 16 32 64 --out ../docs/reports/<date>-cluster-methods/head/
-    uv run analyses/cluster_methods.py --part body --ks 64 96 128 --out ../docs/reports/<date>-cluster-methods/body/
-    uv run analyses/cluster_methods.py --part head --smoke --out <scratch>     # 20,000 units, first k, embed only
+    uv run early/cluster_methods.py --part head --ks 16 32 64 --out ../docs/reports/<date>-cluster-methods/head/
+    uv run early/cluster_methods.py --part body --ks 64 96 128 --out ../docs/reports/<date>-cluster-methods/body/
+    uv run early/cluster_methods.py --part head --smoke --out <scratch>     # 20,000 units, first k, embed only
 """
 import argparse, collections, csv, json, subprocess, sys, time
 from pathlib import Path

@@ -21,8 +21,8 @@ Baselines on the same positions from train.jsonl: unigram (token frequency) and 
 --no-persona scores the same turns with the dials sentence cut from the system prompt.
 Outputs under --out: results.json, run.json, tables/per_token.csv, tables/positions.csv (one row per choice position: turn, gold, top-1 among the choice set, both probabilities) with positions_probs.npy (the probability over the choice set per row, choice order), figures/perplexity.png/pdf.
 
-    uv run analyses/score_tokens.py --adapter ~/backbone/runs/v0b/adapter --out <dir>      # GPU machine
-    uv run analyses/score_tokens.py --smoke --adapter <smoke adapter> --out <scratch>       # 0.8B, 40 turns
+    uv run early/score_tokens.py --adapter ~/backbone/runs/v0b/adapter --out <dir>      # GPU machine
+    uv run early/score_tokens.py --smoke --adapter <smoke adapter> --out <scratch>       # 0.8B, 40 turns
 """
 import argparse, collections, csv, json, math, random, subprocess, sys, time
 from pathlib import Path

@@ -15,8 +15,8 @@ on the test people; oracle gate picks on test (an upper bound). Also top-1 any-o
 scoring category is one of the moment's labels), the number comparable to the codebook's majority match.
 Writes results.json, tables/experts.csv (per category: test positives, AP per expert, gate choice), figures/experts.png/pdf.
 
-    uv run analyses/experts_gate.py --out ../docs/reports/2026-10-18-experts-gate/
-    uv run analyses/experts_gate.py --smoke --out <scratch>     # 300 moments
+    uv run early/experts_gate.py --out ../docs/reports/2026-10-18-experts-gate/
+    uv run early/experts_gate.py --smoke --out <scratch>     # 300 moments
 """
 import argparse, collections, csv, json, subprocess, sys, time
 from pathlib import Path

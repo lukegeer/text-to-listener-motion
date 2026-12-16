@@ -18,7 +18,7 @@ the 5-frame-median-smoothed trace with prominence >= 2 degrees), per second, and
 in any one second of the window (burst), the latter also at minimum swings of 1, 2, 4 and 6 degrees. Outputs: tables/moments.csv,
 figures/range.png/pdf, figures/peak.png/pdf, figures/reversals.png/pdf, results.json, run.json.
 
-    uv run analyses/head_alignment.py --out ../docs/reports/<date>-head-alignment/
+    uv run early/head_alignment.py --out ../docs/reports/<date>-head-alignment/
 """
 import argparse, collections, csv, json, subprocess, sys, time
 from pathlib import Path

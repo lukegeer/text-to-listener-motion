@@ -6,7 +6,7 @@
 (open palms or hands clasped), plus 20 masked windows as controls, from as few recordings as possible among those with a
 working tracker. Writes <out>/clips.csv (clip, file_id, place, start_s, end_s, label, categories, annotation).
 
-    uv run analyses/vlm_pick_head.py --out ~/Documents/research/backbone_data/vlm_pilot2/
+    uv run early/vlm_pick_head.py --out ~/Documents/research/backbone_data/vlm_pilot2/
 """
 import argparse, collections, csv, random, sys
 from pathlib import Path

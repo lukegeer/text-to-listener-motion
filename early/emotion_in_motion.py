@@ -10,7 +10,7 @@ the same for arousal. Logistic regression (balanced, standardized), train people
 the continuous targets; a floor from labels shuffled within person. Also one token-agnostic model over all units
 (features plus the token one-hot). Writes results.json, tables/per_token.csv, figures/emotion_in_motion.png/pdf.
 
-    uv run analyses/emotion_in_motion.py --out ../docs/reports/2026-10-19-emotion-in-motion/
+    uv run early/emotion_in_motion.py --out ../docs/reports/2026-10-19-emotion-in-motion/
 """
 import argparse, collections, csv, json, subprocess, sys, time
 from pathlib import Path

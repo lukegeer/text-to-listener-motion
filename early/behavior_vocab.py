@@ -11,7 +11,7 @@ or direction) kept underneath. Outputs: categories.csv, variants.csv, unmapped.c
 --moments (every moment with its categories, written to the data folder), category_counts.png/pdf, results.json,
 run.json.
 
-    uv run scripts/analyses/behavior_vocab.py --extracted <dir of *.jsonl> \
+    uv run scripts/early/behavior_vocab.py --extracted <dir of *.jsonl> \
         --out docs/reports/2026-10-01-behavior-vocabulary/
 """
 import argparse, collections, csv, glob, json, os, subprocess, sys, time

@@ -14,7 +14,7 @@ each as top against bottom tercile with the within-person shuffle floor averaged
 speaking units (own-vad share >= 0.5) and listening units (share 0) for all body and face touch.
 Writes tables/auc_residual.csv, figures/auc_residual.png/pdf, results.json, run.json.
 
-    uv run analyses/emotion_residual.py --out ../docs/reports/2026-10-19-emotion-in-motion/residual/
+    uv run early/emotion_residual.py --out ../docs/reports/2026-10-19-emotion-in-motion/residual/
 """
 import argparse, collections, csv, json, subprocess, sys, time
 from pathlib import Path

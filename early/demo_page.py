@@ -15,9 +15,9 @@ beside three v0 turns), chips that play the matching clip, and a footer with mod
 size and date. Ends with a self-check: the file parses, every element id the script uses
 exists, every chip family has a clip, every dial has its five levels.
 
-    uv run analyses/demo_page.py --gen ~/Documents/research/backbone_data/v0/gen \\
+    uv run early/demo_page.py --gen ~/Documents/research/backbone_data/v0/gen \\
         --out ../docs/talks/2026-10-19-demo.html
-    uv run analyses/demo_page.py --smoke --out /tmp/demo_smoke.html
+    uv run early/demo_page.py --smoke --out /tmp/demo_smoke.html
 """
 import argparse, base64, csv, datetime, html, json, re, sys
 from html.parser import HTMLParser

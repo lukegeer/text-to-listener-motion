@@ -23,8 +23,8 @@
 Outputs under --out: tables/groups.csv, tables/rates_by_group.csv, tables/within_person.csv,
 figures/feeling_rates.png/pdf, results.json, run.json.
 
-    uv run analyses/feeling_check.py --out ../docs/reports/<date>-feeling-check/
-    uv run analyses/feeling_check.py --smoke --out <scratch>/feeling-check   (50 recordings, 100 resamples)
+    uv run early/feeling_check.py --out ../docs/reports/<date>-feeling-check/
+    uv run early/feeling_check.py --smoke --out <scratch>/feeling-check   (50 recordings, 100 resamples)
 """
 import argparse, collections, csv, json, re, subprocess, sys, time
 from pathlib import Path

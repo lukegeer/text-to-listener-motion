@@ -19,8 +19,8 @@ majority match with the generic share under --max-generic, the per-unit table
 <units-dir>/units_clusters_<stem>_k<k>_p<purity>.csv (cluster id, merged entry id, entry name) that
 build_corpus.py --codebook can read.
 
-    uv run analyses/codebook_sweep.py --out ../docs/reports/2026-10-18-codebook-sweep/
-    uv run analyses/codebook_sweep.py --smoke --out <scratch>      # 20,000 units, ks 32 64
+    uv run early/codebook_sweep.py --out ../docs/reports/2026-10-18-codebook-sweep/
+    uv run early/codebook_sweep.py --smoke --out <scratch>      # 20,000 units, ks 32 64
 """
 import argparse, collections, csv, json, subprocess, sys, time
 from pathlib import Path

@@ -22,8 +22,8 @@ and yaw (nose 55 relative to neck 12, degrees, mean removed) the power in the 1 
 band's share of the total power, the number of peaks plus valleys per second with prominence 2
 degrees, and the dominant frequency above 0.5 Hz.
 
-    uv run analyses/train_labeler.py --out ../docs/reports/<date>-labeler/
-    uv run analyses/train_labeler.py --families --head-rhythm --name labeler_v1_headrhythm --out <dir>
+    uv run early/train_labeler.py --out ../docs/reports/<date>-labeler/
+    uv run early/train_labeler.py --families --head-rhythm --name labeler_v1_headrhythm --out <dir>
 """
 import argparse, csv, json, subprocess, sys, time
 from pathlib import Path

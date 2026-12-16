@@ -11,7 +11,7 @@ the annotated window [start_ts, end_ts + 1) s and within 5 s either side. Contro
 window of the same length per moment, same recording, at least 5 s from any face-touch moment.
 Outputs: tables/moments.csv, figures/distance.png/pdf, figures/onset.png/pdf, results.json, run.json.
 
-    uv run analyses/face_touch_alignment.py --out ../docs/reports/<date>-skeleton-alignment/
+    uv run early/face_touch_alignment.py --out ../docs/reports/<date>-skeleton-alignment/
 """
 import argparse, collections, csv, json, math, subprocess, sys, time
 from pathlib import Path

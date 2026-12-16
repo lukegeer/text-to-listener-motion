@@ -22,8 +22,8 @@ Split by participant (the P#### in the file id without its A/B suffix), --test-f
 seed --seed. Outputs under --out: frames.npy (N x 366 float16), windows.csv (one row per window
 with frame_offset and n_frames into frames.npy), results.json, run.json.
 
-    uv run analyses/build_windows.py --out ~/Documents/research/backbone_data/seamless_windows/
-    uv run analyses/build_windows.py --smoke --out <scratch>     # 3 recordings
+    uv run early/build_windows.py --out ~/Documents/research/backbone_data/seamless_windows/
+    uv run early/build_windows.py --smoke --out <scratch>     # 3 recordings
 """
 import argparse, collections, csv, json, subprocess, sys, time
 from pathlib import Path

@@ -14,8 +14,8 @@ distance of the token distribution from the real one, and a text judge: --judge 
 ("a natural, coherent reply to the partner's last turn, in this person's voice") blind to the mode, cached as
 judge_<mode>.jsonl under --gen. Writes results.json, tables/designs.csv, figures/designs.png/pdf.
 
-    uv run analyses/compare_designs.py --gen ~/backbone/runs/eval/gen_v6 --judge Qwen/Qwen3.5-9B --out ~/backbone/runs/eval/designs   # GPU machine
-    uv run analyses/compare_designs.py --gen <dir> --out <dir>                                                                        # stats only
+    uv run early/compare_designs.py --gen ~/backbone/runs/eval/gen_v6 --judge Qwen/Qwen3.5-9B --out ~/backbone/runs/eval/designs   # GPU machine
+    uv run early/compare_designs.py --gen <dir> --out <dir>                                                                        # stats only
 """
 import argparse, collections, csv, json, re, subprocess, sys, time
 from pathlib import Path

@@ -19,7 +19,7 @@ played only from units recorded while that person was not speaking.
 Writes figures/<id>.mp4 (front view, both panels, captions) and figures/<id>.png (eight frames each) plus
 results.json with the timelines.
 
-    uv run analyses/render_generated.py --gen ~/Documents/research/backbone_data/gen_v6 --ids V00_...:46 ... --out ../docs/reports/2026-10-18-generated-samples/
+    uv run early/render_generated.py --gen ~/Documents/research/backbone_data/gen_v6 --ids V00_...:46 ... --out ../docs/reports/2026-10-18-generated-samples/
 """
 import argparse, collections, csv, json, re, subprocess, sys, time
 from pathlib import Path

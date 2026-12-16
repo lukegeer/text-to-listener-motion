@@ -9,7 +9,7 @@ Poses one recording's SMPL-H joint angles through the SMPL-X neutral model (same
 (a) stick figures across one annotated moment and (b) right/left index fingertip distance to
 the nose and lower lip over the whole recording, with every 3P-V moment shaded.
 
-    uv run scripts/analyses/skeleton_check.py \
+    uv run scripts/early/skeleton_check.py \
         --pose-dir ~/Documents/research/backbone_data/seamless_pose/<file_id> \
         --annotations ~/Documents/research/backbone_data/seamless_annotations/3P-V/<file_id>.json \
         --model ~/smplx/SMPLX_NEUTRAL.npz \

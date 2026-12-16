@@ -30,7 +30,7 @@ results.json, run.json.
 Default run: a seeded pick of --cap 200 recordings (round-robin over people, so as many distinct people as possible,
 the first --min-test 40 from test-split people); --all runs every recording.
 
-    uv run analyses/listener_emotion.py --out ../docs/reports/2026-11-05-listener-emotion/   (--smoke: 20 recordings, --all: 1,123)
+    uv run early/listener_emotion.py --out ../docs/reports/2026-11-05-listener-emotion/   (--smoke: 20 recordings, --all: 1,123)
 """
 import argparse, csv, json, subprocess, sys, time
 from pathlib import Path

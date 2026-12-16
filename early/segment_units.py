@@ -32,10 +32,10 @@ the face tracker's alignment_head_rotation under --movement (fetch_movement.py, 
 instead of lib.seamless.head_pose; frames the tracker marks invalid count as untracked; recordings
 without the file are skipped; written to seamless_units_head_trk/ by default.
 
-    uv run analyses/segment_units.py --out ../docs/reports/<date>-codebook-preview/segment/
-    uv run analyses/segment_units.py --part head --out ../docs/reports/<date>-codebook-streams/head/segment/
-    uv run analyses/segment_units.py --part head --head-signal tracker --out ../docs/reports/<date>-head-tracker/segment/
-    uv run analyses/segment_units.py --smoke --out <scratch> --units-dir <scratch>/units   # 5 recordings
+    uv run early/segment_units.py --out ../docs/reports/<date>-codebook-preview/segment/
+    uv run early/segment_units.py --part head --out ../docs/reports/<date>-codebook-streams/head/segment/
+    uv run early/segment_units.py --part head --head-signal tracker --out ../docs/reports/<date>-head-tracker/segment/
+    uv run early/segment_units.py --smoke --out <scratch> --units-dir <scratch>/units   # 5 recordings
 """
 import argparse, csv, json, subprocess, sys, time
 from pathlib import Path

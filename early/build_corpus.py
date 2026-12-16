@@ -32,8 +32,8 @@ the same interaction, as in dials.py):
 Outputs: <corpus-dir>/{tokens.json,train.jsonl,val.jsonl,test.jsonl} and under --out results.json,
 run.json, tables/token_counts.csv, figures/tokens_per_100_words.png/pdf.
 
-    uv run analyses/build_corpus.py --out ../docs/reports/<date>-corpus-v1/
-    uv run analyses/build_corpus.py --smoke --corpus-dir <scratch>/corpus --out <scratch>/report
+    uv run early/build_corpus.py --out ../docs/reports/<date>-corpus-v1/
+    uv run early/build_corpus.py --smoke --corpus-dir <scratch>/corpus --out <scratch>/report
 """
 import argparse, re, collections, csv, json, random, subprocess, sys, time
 from pathlib import Path

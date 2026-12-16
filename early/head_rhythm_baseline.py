@@ -12,7 +12,7 @@ scored the same way on the same positions, plus their top-1. Optionally the nod-
 and HEAD_SHAKE windows against the other listening positions) for the model and the n-grams, from head_nod_check.py's
 time alignment. Writes rhythm_baseline.csv and rhythm_baseline.json under --out and figures/rhythm_baseline.{png,pdf} beside it.
 
-    uv run analyses/head_rhythm_baseline.py --score <score dir> --corpus ~/Documents/research/backbone_data/corpus_v13h --out <report dir>/tables/
+    uv run early/head_rhythm_baseline.py --score <score dir> --corpus ~/Documents/research/backbone_data/corpus_v13h --out <report dir>/tables/
 """
 import argparse, collections, csv, json, re, sys
 from pathlib import Path

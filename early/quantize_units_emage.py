@@ -17,8 +17,8 @@ majority = "emage upper <id>" so the trainer's token name carries no human meani
 --out: results.json (codes used, usage entropy, the per-code majority human label and purity by the
 same anchoring as cluster_codebook, majority match on test units) and tables/codes_<part>.csv.
 
-    uv run analyses/quantize_units_emage.py --out ../docs/reports/2026-10-18-codebook-emage/
-    uv run analyses/quantize_units_emage.py --smoke --out <scratch>     # 20 recordings
+    uv run early/quantize_units_emage.py --out ../docs/reports/2026-10-18-codebook-emage/
+    uv run early/quantize_units_emage.py --smoke --out <scratch>     # 20 recordings
 """
 import argparse, collections, csv, json, subprocess, sys, time
 from pathlib import Path

@@ -18,8 +18,8 @@ text box prefilled with a proposed name (the top actor+action pair in plain word
 mixed, wrong_name). The same names and tallies go to cluster_names_proposed.csv next to the sheet.
 GIFs are rendered in parallel (--workers); --no-render skips clips whose GIF already exists.
 
-    uv run analyses/cluster_sheet.py --no-render --out ~/Documents/research/backbone_data/codebook_sheet/
-    uv run analyses/cluster_sheet.py --smoke --out <scratch>     # 4 clusters, 2 units each
+    uv run early/cluster_sheet.py --no-render --out ~/Documents/research/backbone_data/codebook_sheet/
+    uv run early/cluster_sheet.py --smoke --out <scratch>     # 4 clusters, 2 units each
 """
 import argparse, collections, csv, html, json, random, sys, time
 from concurrent.futures import ProcessPoolExecutor

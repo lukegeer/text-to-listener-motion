@@ -30,9 +30,9 @@ seamless_units_body/ instead and skips the per-part set; names still come from e
 cluster tables show whether the head stream's entries carry head names. Table names keep `whole`
 (all columns of the stream's description).
 
-    uv run analyses/cluster_codebook.py --out ../docs/reports/<date>-codebook-preview/
-    uv run analyses/cluster_codebook.py --part head --features units_embed.npy --ks 16 32 64 --k-ref 32 --out ../docs/reports/<date>-codebook-streams/head/
-    uv run analyses/cluster_codebook.py --smoke --units-dir <scratch>/units --out <scratch>   # 20,000 units, k 32
+    uv run early/cluster_codebook.py --out ../docs/reports/<date>-codebook-preview/
+    uv run early/cluster_codebook.py --part head --features units_embed.npy --ks 16 32 64 --k-ref 32 --out ../docs/reports/<date>-codebook-streams/head/
+    uv run early/cluster_codebook.py --smoke --units-dir <scratch>/units --out <scratch>   # 20,000 units, k 32
 """
 import argparse, collections, csv, json, subprocess, sys, time
 from pathlib import Path

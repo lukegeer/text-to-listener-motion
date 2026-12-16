@@ -16,8 +16,8 @@ probing smplh/is_valid with HEAD requests and cached in <out>/where.csv.
 
 Writes <out>/<feature>/<file_id>.npy and <out>/fetch_log.csv (file_id, feature, status, bytes).
 
-    uv run analyses/fetch_movement.py --out ~/Documents/research/backbone_data/seamless_movement/
-    uv run analyses/fetch_movement.py --smoke --out <scratch>      # 5 recordings
+    uv run early/fetch_movement.py --out ~/Documents/research/backbone_data/seamless_movement/
+    uv run early/fetch_movement.py --smoke --out <scratch>      # 5 recordings
 """
 import argparse, csv, sys, time, urllib.request, urllib.error
 from concurrent.futures import ThreadPoolExecutor

@@ -15,8 +15,8 @@ score for nod vs shake, a logistic regression's held-out accuracy (train people 
 oscillation features, the 8-way head label accuracy, and per-axis variance per label. Writes results.json,
 tables/separability.csv, tables/per_label_axis.csv, figures/nod_shake.png/pdf.
 
-    uv run analyses/head_signal_check.py --out ../docs/reports/2026-10-18-head-signal/
-    uv run analyses/head_signal_check.py --smoke --out <scratch>    # 60 recordings
+    uv run early/head_signal_check.py --out ../docs/reports/2026-10-18-head-signal/
+    uv run early/head_signal_check.py --smoke --out <scratch>    # 60 recordings
 """
 import argparse, collections, csv, json, subprocess, sys, time
 from pathlib import Path

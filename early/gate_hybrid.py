@@ -7,7 +7,7 @@ fewer than --threshold words, otherwise the 9B writer's words with the adapter's
 cache of the chosen source is copied per turn, so compare_designs.py can score the hybrid without a new judge run.
 Writes <gen>/gate-hybrid[-<threshold>].jsonl and judge_gate-hybrid[-<threshold>].jsonl (the four-word hybrid keeps the bare name).
 
-    uv run analyses/gate_hybrid.py --gen ~/Documents/research/backbone_data/gen_hybrid --threshold 4
+    uv run early/gate_hybrid.py --gen ~/Documents/research/backbone_data/gen_hybrid --threshold 4
 """
 import argparse, json
 from pathlib import Path

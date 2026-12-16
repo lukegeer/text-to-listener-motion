@@ -23,8 +23,8 @@ test people, and for event categories the masked-only and annotated-only test sp
 Outputs under --out: tables/per_category.csv (same columns as train_labeler.py), figures/pr.png/pdf,
 results.json, run.json, the fitted heads under --models (labeler_v1_emage[_v0][_families].joblib).
 
-    uv run analyses/train_labeler_emage.py --out ../docs/reports/<date>-labeler-v1/emage/
-    uv run analyses/train_labeler_emage.py --families --with-v0 --out <dir>
+    uv run early/train_labeler_emage.py --out ../docs/reports/<date>-labeler-v1/emage/
+    uv run early/train_labeler_emage.py --families --with-v0 --out <dir>
 """
 import argparse, csv, json, subprocess, sys, time, urllib.request
 from pathlib import Path

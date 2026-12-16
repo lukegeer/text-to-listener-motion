@@ -21,10 +21,10 @@ tables/rules_vs_human.csv (precision, recall per category) and results.json. Wri
 ~/Documents/research/backbone_data/anchors/<segments>/ (data, 15 MB; one record per
 unit: ids, times, human labels, words, the fragment fields, the fragment text, the rule labels).
 
-    uv run analyses/motion_fragments.py --out ../docs/reports/2026-10-18-motion-fragments/           # anchored units + the 1,000 sample
-    uv run analyses/motion_fragments.py --all --out <dir>                                            # every unit
-    uv run analyses/motion_fragments.py --segments moments --out <dir>/moments/                      # one record per human moment, over its own span
-    uv run analyses/motion_fragments.py --smoke --out <scratch>                                       # 20 recordings
+    uv run early/motion_fragments.py --out ../docs/reports/2026-10-18-motion-fragments/           # anchored units + the 1,000 sample
+    uv run early/motion_fragments.py --all --out <dir>                                            # every unit
+    uv run early/motion_fragments.py --segments moments --out <dir>/moments/                      # one record per human moment, over its own span
+    uv run early/motion_fragments.py --smoke --out <scratch>                                       # 20 recordings
 """
 import argparse, collections, csv, json, subprocess, sys, time
 from pathlib import Path

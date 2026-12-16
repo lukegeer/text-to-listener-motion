@@ -14,10 +14,10 @@ more times in a row) and the share with at least one family token (<ILLUSTRATOR>
 <HANDS_TOGETHER> <POSTURE> <HEAD>). The numbers are merged into --out/results.json under "train_curve" (per label)
 and "loops" (persona_match.py writes that file first; this script adds to it).
 
-    uv run analyses/train_curve_samples.py --log v0=~/Documents/research/backbone_data/v0/log.jsonl \
+    uv run early/train_curve_samples.py --log v0=~/Documents/research/backbone_data/v0/log.jsonl \
         v0b=~/Documents/research/backbone_data/v0b/log.jsonl --gen ~/Documents/research/backbone_data/v0/gen_union \
         --out ../docs/reports/<date>-persona-match/
-    uv run analyses/train_curve_samples.py --smoke --log v0=<log.jsonl> --out <scratch>   # tolerates a missing --gen
+    uv run early/train_curve_samples.py --smoke --log v0=<log.jsonl> --out <scratch>   # tolerates a missing --gen
 """
 import argparse, collections, csv, json, re, subprocess, sys, time
 from pathlib import Path

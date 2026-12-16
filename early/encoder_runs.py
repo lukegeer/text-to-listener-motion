@@ -12,8 +12,8 @@ tables/runs.csv, tables/per_category.csv (top-3 recall per category per run), fi
 The winner per stream is the variant with the best validation score (the score the epoch choice used); its test
 score and its gains against the two references are in results.json under winner.
 
-    uv run analyses/encoder_runs.py --out ../docs/reports/2026-10-18-encoder-v2/
-    uv run analyses/encoder_runs.py --smoke --out <scratch>      # the references only, no runs needed
+    uv run early/encoder_runs.py --out ../docs/reports/2026-10-18-encoder-v2/
+    uv run early/encoder_runs.py --smoke --out <scratch>      # the references only, no runs needed
 """
 import argparse, csv, json, math, subprocess, sys, time
 from pathlib import Path

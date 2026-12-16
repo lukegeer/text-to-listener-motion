@@ -9,7 +9,7 @@ category is one of the moment's labels), macro average precision over categories
 positives, per category AP, and the same for a bag-of-words model as a check. Writes results.json, tables/ceiling.csv,
 figures/ceiling.png/pdf (text AP per category against the mixture-of-experts gate AP from --experts when given).
 
-    uv run analyses/label_ceiling.py --out ../docs/reports/2026-10-18-label-ceiling/
+    uv run early/label_ceiling.py --out ../docs/reports/2026-10-18-label-ceiling/
 """
 import argparse, csv, json, subprocess, sys, time
 from pathlib import Path

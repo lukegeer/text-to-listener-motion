@@ -12,7 +12,7 @@ with a bootstrap 95% CI over units and the same d on the test people alone as a 
 shuffled within person (5 seeds), the 95th percentile of |d| across features. Writes tables/effects_<group>.csv,
 tables/top_features.csv, figures/effects.png/pdf, results.json, run.json.
 
-    uv run analyses/emotion_effects.py --out ../docs/reports/2026-10-19-emotion-in-motion/effects/
+    uv run early/emotion_effects.py --out ../docs/reports/2026-10-19-emotion-in-motion/effects/
 """
 import argparse, collections, csv, json, subprocess, sys, time
 from pathlib import Path

@@ -17,8 +17,8 @@ largest score over its threshold, or the v5 cluster token <Gnnn>. Reports test-p
 trusted category, the share of units named, the token count. Writes <units-dir>/units_clusters_v6.csv in the
 codebook columns (build_corpus.py --codebook reads it), tables/trusted.csv, results.json, figures/trusted.png/pdf.
 
-    uv run analyses/build_vocab_v6.py --out ../docs/reports/2026-10-18-vocab-v6/
-    uv run analyses/build_vocab_v6.py --smoke --out <scratch>     # 15,000 units
+    uv run early/build_vocab_v6.py --out ../docs/reports/2026-10-18-vocab-v6/
+    uv run early/build_vocab_v6.py --smoke --out <scratch>     # 15,000 units
 """
 import argparse, collections, csv, json, subprocess, sys, time
 from pathlib import Path

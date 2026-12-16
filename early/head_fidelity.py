@@ -10,7 +10,7 @@ degrees per frame of the piece itself, of the piece minus its center (what the t
 single count-weighted mean piece (one shape for everything); the rest layer against its nearest rest state and against
 the training median pose. Writes fidelity.json under --out.
 
-    uv run analyses/head_fidelity.py --out <report dir>/tables
+    uv run early/head_fidelity.py --out <report dir>/tables
 """
 import argparse, csv, json, sys
 from pathlib import Path

@@ -11,9 +11,9 @@ read. key.csv (name, window_id, group, categories, nod_score) to --out, sheet.ht
 "nods" where the head trace shows a nod (two or more dips of a few degrees within a second or so), exports marks.csv.
 --score marks.csv: share ticked in each group with Wilson intervals, to results.json in --out.
 
-    uv run analyses/nod_check.py --make --list ../docs/reports/2026-10-29-classifier-v2/tracker2/tables/nod_disagreements.csv \
+    uv run early/nod_check.py --make --list ../docs/reports/2026-10-29-classifier-v2/tracker2/tables/nod_disagreements.csv \
         --preds ../docs/reports/2026-10-29-classifier-v2/tracker2/tables/test_predictions.csv --out ../docs/reports/2026-10-29-classifier-v2/nod_check/
-    uv run analyses/nod_check.py --score ../docs/reports/2026-10-29-classifier-v2/nod_check/marks.csv --out ../docs/reports/2026-10-29-classifier-v2/nod_check/
+    uv run early/nod_check.py --score ../docs/reports/2026-10-29-classifier-v2/nod_check/marks.csv --out ../docs/reports/2026-10-29-classifier-v2/nod_check/
 """
 import argparse, csv, json, sys
 from pathlib import Path

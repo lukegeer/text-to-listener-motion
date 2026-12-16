@@ -26,8 +26,8 @@ participants, the normaliser of the plan's reward.
 Outputs under --out: tables/dials_per_recording.csv, tables/dials_per_participant.csv,
 results.json, run.json, figures/dials_dist.png/pdf.
 
-    uv run analyses/dials.py --out ../docs/reports/<date>-dials/
-    uv run analyses/dials.py --smoke --events-dir <scratch>/events --out <scratch>/dials
+    uv run early/dials.py --out ../docs/reports/<date>-dials/
+    uv run early/dials.py --smoke --events-dir <scratch>/events --out <scratch>/dials
 """
 import argparse, collections, csv, json, subprocess, sys, time
 from pathlib import Path

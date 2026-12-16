@@ -13,7 +13,7 @@ positives, CV-by-person AP), figures/compare_families.png/pdf, results.json (eve
 tables, plus which candidate beats v0 per family and the fine-category mean AP), run.json (this
 command plus each candidate's run.json: command, commit, device, seconds).
 
-    uv run analyses/compare_labelers.py --candidates headrhythm gcn emage emage_v0 --out ../docs/reports/<date>-labeler-v1/
+    uv run early/compare_labelers.py --candidates headrhythm gcn emage emage_v0 --out ../docs/reports/<date>-labeler-v1/
 """
 import argparse, csv, json, shutil, subprocess, sys, time
 from pathlib import Path

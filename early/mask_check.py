@@ -14,8 +14,8 @@ posture (a state: arms crossed, hands clasped, on hips, leaning, slumped), then 
 annotated windows (how visible behaviors are in the stick figure at all), and the posture rate of
 each kind, all with Wilson intervals, to results.json in --out.
 
-    uv run analyses/mask_check.py --make --out ../docs/reports/2026-10-04-mask-check/
-    uv run analyses/mask_check.py --score ../docs/reports/2026-10-04-mask-check/marks.csv \
+    uv run early/mask_check.py --make --out ../docs/reports/2026-10-04-mask-check/
+    uv run early/mask_check.py --score ../docs/reports/2026-10-04-mask-check/marks.csv \
         --out ../docs/reports/2026-10-04-mask-check/
 """
 import argparse, csv, json, subprocess, sys, time

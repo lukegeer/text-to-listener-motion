@@ -14,7 +14,7 @@ three readers per behavior token with 800+ units and over all units of a stream:
              bound on what a face reader can recover, not an independent signal.
 Writes results.json, tables/ceiling.csv, figures/ceiling.png/pdf.
 
-    uv run analyses/emotion_ceiling.py --out ../docs/reports/2026-10-19-emotion-in-motion/ceiling/
+    uv run early/emotion_ceiling.py --out ../docs/reports/2026-10-19-emotion-in-motion/ceiling/
 """
 import argparse, collections, csv, json, subprocess, sys, time
 from pathlib import Path

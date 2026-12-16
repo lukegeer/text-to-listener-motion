@@ -13,7 +13,7 @@ by side (one per model). --span listen scores the listener on the dyadic corpus 
 of each turn, with the given pause tokens removed from both streams, so a hit is an own body or head token placed in the
 partner's words where the real one was; turns without the span are dropped. Writes results.json, tables/insertion.csv, figures/insertion.png/pdf.
 
-    uv run analyses/score_insertion.py --gen runs/eval/ins_real/ins_v6c/insert-real.jsonl runs/eval/ins_real/cb_v6/insert-real.jsonl --real runs/eval/ins_real/ins_v6c/real.jsonl --tokens corpus_v6/tokens.json --out <dir>
+    uv run early/score_insertion.py --gen runs/eval/ins_real/ins_v6c/insert-real.jsonl runs/eval/ins_real/cb_v6/insert-real.jsonl --real runs/eval/ins_real/ins_v6c/real.jsonl --tokens corpus_v6/tokens.json --out <dir>
 """
 import argparse, collections, csv, json, re, subprocess, sys, time
 from pathlib import Path

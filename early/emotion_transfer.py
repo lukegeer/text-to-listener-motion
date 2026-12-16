@@ -8,7 +8,7 @@ people, AUC for positive vs negative (centered valence terciles within the test 
 illustrator (open palms, point outward), adaptor (face touch, hands clasped), posture (hands on hips). Also the
 within-group number for reference. Writes results.json, tables/transfer.csv.
 
-    uv run analyses/emotion_transfer.py --out ../docs/reports/2026-10-19-emotion-in-motion/transfer/
+    uv run early/emotion_transfer.py --out ../docs/reports/2026-10-19-emotion-in-motion/transfer/
 """
 import argparse, csv, json, subprocess, sys, time
 from pathlib import Path

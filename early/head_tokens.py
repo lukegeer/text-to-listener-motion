@@ -13,7 +13,7 @@ fewer than 90% valid tracker frames are skipped (no token). Writes movement.csv 
 units_clusters layout (unit, file_id, participant, split, start_s, end_s, cluster, unlabeled, majority), the majority
 column holding a plain name read off the center, centers.json, figures/centers.png, results.json.
 
-    uv run analyses/head_tokens.py --out ~/Documents/research/backbone_data/seamless_head_tokens/
+    uv run early/head_tokens.py --out ~/Documents/research/backbone_data/seamless_head_tokens/
 """
 import argparse, csv, json, sys, time
 from pathlib import Path

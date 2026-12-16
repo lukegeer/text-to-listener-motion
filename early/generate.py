@@ -34,8 +34,8 @@ Sampling: temperature 0.7, top-p 0.9, max 120 new tokens, batched with left padd
 Outputs under --out: <mode>.jsonl (participant, example id, mode, dial_setting, text, tokens, n_words),
 <mode>_sweep_<dial>.jsonl, run.json (model, adapter, commit, timings per mode).
 
-    uv run analyses/generate.py --adapter ~/backbone/runs/v0/adapter --out <dir>                  # GPU machine
-    uv run analyses/generate.py --smoke --adapter <scratch>/smoke/adapter --out <scratch>/gen       # this Mac
+    uv run early/generate.py --adapter ~/backbone/runs/v0/adapter --out <dir>                  # GPU machine
+    uv run early/generate.py --smoke --adapter <scratch>/smoke/adapter --out <scratch>/gen       # this Mac
 """
 import argparse, collections, csv, json, random, re, subprocess, sys, time
 from pathlib import Path

@@ -8,7 +8,7 @@ One row per annotated moment and class it carries (nod, head_shake, face_touch, 
 from the annotation itself, probability 1, no side, size or target. Only recordings with at least one annotation get a
 file, so a corpus built on this folder has those 1,616 recordings and the classifier's guesses nowhere.
 
-    uv run analyses/human_events.py --out ~/Documents/research/backbone_data/seamless_events_h/
+    uv run early/human_events.py --out ~/Documents/research/backbone_data/seamless_events_h/
 """
 import argparse, csv, sys
 from collections import defaultdict

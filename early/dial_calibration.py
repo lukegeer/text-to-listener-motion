@@ -7,7 +7,7 @@ realized statistic of the generated clips in z units of the training clips, the 
 across-people correlation of commanded against realized z in the panel title. Reads persona_eval.py's json (sweep,
 clip_corr) and the trainer's "clip dials:" line (mean +- std per dial) copied from the run log.
 
-    uv run analyses/dial_calibration.py --eval <persona_eval_g1.json> --stats <run.log> --out <dir> [--name head]
+    uv run early/dial_calibration.py --eval <persona_eval_g1.json> --stats <run.log> --out <dir> [--name head]
 """
 import argparse, csv, json, math, re
 from pathlib import Path

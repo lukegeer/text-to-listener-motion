@@ -11,8 +11,8 @@ entry_name on the same units as the comparison. Also a text-embedding kNN ceilin
 results.json, tables/scores.csv, tables/bins_k<k>.csv (bin, size, anchored, majority, purity, five most central
 summaries) for the best k, tables/units_k<k>.csv (unit, bin), figures/map.png/pdf (t-SNE of the embeddings colored
 by bin, anchored units marked).
-    uv run analyses/vlm_cluster_captions.py --captions ~/Documents/research/backbone_data/vlm_corpus/captions_free.jsonl --out ../docs/reports/2026-10-18-vlm-bins/
-    uv run analyses/vlm_cluster_captions.py --smoke --out <scratch>     # the 40 pilot captions, ks 4 8
+    uv run early/vlm_cluster_captions.py --captions ~/Documents/research/backbone_data/vlm_corpus/captions_free.jsonl --out ../docs/reports/2026-10-18-vlm-bins/
+    uv run early/vlm_cluster_captions.py --smoke --out <scratch>     # the 40 pilot captions, ks 4 8
 """
 import argparse, collections, csv, json, subprocess, sys, time
 from pathlib import Path

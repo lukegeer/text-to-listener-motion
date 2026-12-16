@@ -12,7 +12,7 @@ within each kind against flat k-means with the same total number of clusters. Si
 (a unit whose moment labels span two kinds is dropped there). Writes results.json, tables/kinds.csv,
 tables/within.csv, figures/hierarchy.png/pdf.
 
-    uv run analyses/hierarchy_check.py --out ../docs/reports/2026-10-18-hierarchy/
+    uv run early/hierarchy_check.py --out ../docs/reports/2026-10-18-hierarchy/
 """
 import argparse, collections, csv, json, subprocess, sys, time
 from pathlib import Path

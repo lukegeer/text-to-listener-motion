@@ -8,7 +8,7 @@ next word piece" (the restricted choice the inserter decodes with), summed into 
 on (a) the real test turns (the inserter's own training distribution, tokens stripped) and (b) a generated text
 file (the 9B writer's words). Also the share of positions where any token wins outright. Writes results.json.
 
-    uv run analyses/insert_rate.py --adapter runs/ins_v6/adapter --corpus corpus_v6 --gen runs/eval/gen_v6_ins2/two-stage-9b.jsonl --out <dir>
+    uv run early/insert_rate.py --adapter runs/ins_v6/adapter --corpus corpus_v6 --gen runs/eval/gen_v6_ins2/two-stage-9b.jsonl --out <dir>
 """
 import argparse, json, re, sys, time
 from pathlib import Path

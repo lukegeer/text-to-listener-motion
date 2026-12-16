@@ -40,8 +40,8 @@ Not run: the clip-level split of v0 (cv_by_clip_same_people), to stay inside the
 Outputs under --out: tables/per_category.csv (same columns as train_labeler.py), figures/pr.png/pdf,
 results.json, run.json, the final model under --models (labeler_v1_gcn[_families].pt).
 
-    uv run analyses/train_labeler_gcn.py --out ../docs/reports/<date>-labeler-v1/gcn/
-    uv run analyses/train_labeler_gcn.py --families --out ../docs/reports/<date>-labeler-v1/gcn_families/
+    uv run early/train_labeler_gcn.py --out ../docs/reports/<date>-labeler-v1/gcn/
+    uv run early/train_labeler_gcn.py --families --out ../docs/reports/<date>-labeler-v1/gcn_families/
 """
 import argparse, csv, json, subprocess, sys, time, urllib.request
 from pathlib import Path

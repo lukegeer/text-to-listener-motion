@@ -40,9 +40,9 @@ the shared-label positives on top. --fine-labels adds the 3P-V actor+action pair
 labels (two units are positives when they share a category or a pair). results.json also holds the per-category top-3
 recall and the NOD vs HEAD_SHAKE confusion (share of NOD test units whose neighbors vote HEAD_SHAKE and the reverse).
 
-    uv run analyses/train_unit_encoder.py --prep --out <dir>                 # Mac, ~2 min
-    uv run analyses/train_unit_encoder.py --train --out ~/backbone/runs/codebook/enc   # GPU machine
-    uv run analyses/train_unit_encoder.py --prep --train --smoke --out <scratch>   # 2,000 units, 2 epochs
+    uv run early/train_unit_encoder.py --prep --out <dir>                 # Mac, ~2 min
+    uv run early/train_unit_encoder.py --train --out ~/backbone/runs/codebook/enc   # GPU machine
+    uv run early/train_unit_encoder.py --prep --train --smoke --out <scratch>   # 2,000 units, 2 epochs
 """
 import argparse, collections, csv, json, math, random, subprocess, sys, time
 from pathlib import Path

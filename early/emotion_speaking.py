@@ -15,7 +15,7 @@ logistic reader as emotion_in_motion.py (balanced, standardized, C 0.3) with its
 speaking share alone for the all-units arousal and valence terciles. Writes tables/auc_by_speaking.csv,
 tables/effects_by_speaking.csv, tables/speaking_assoc.csv, figures/auc_by_speaking.png/pdf, results.json, run.json.
 
-    uv run analyses/emotion_speaking.py --out ../docs/reports/2026-10-19-emotion-in-motion/speaking/
+    uv run early/emotion_speaking.py --out ../docs/reports/2026-10-19-emotion-in-motion/speaking/
 """
 import argparse, collections, csv, json, subprocess, sys, time
 from pathlib import Path

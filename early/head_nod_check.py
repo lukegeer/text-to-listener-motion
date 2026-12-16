@@ -11,7 +11,7 @@ annotator's NOD windows (HEAD_SHAKE likewise) with the other listening positions
 probability of any movement and of a pitch-type (yaw-type) movement, the gold share of the same, the greedy prediction,
 and the AUC of each probability for inside vs outside. The gold rows say whether the tokens see the marked nods at all.
 
-    uv run analyses/head_nod_check.py --score <score dir> --corpus ~/Documents/research/backbone_data/corpus_v13h --out <report dir>
+    uv run early/head_nod_check.py --score <score dir> --corpus ~/Documents/research/backbone_data/corpus_v13h --out <report dir>
 """
 import argparse, collections, csv, json, sys
 from pathlib import Path

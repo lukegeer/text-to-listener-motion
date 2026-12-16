@@ -7,7 +7,7 @@ confidence per frame): head.mp4, a square around the nose 1.6 shoulder widths wi
 upper body from the top of the head to the hips scaled to 768 px tall. 15 fps, at most --max-s seconds from the start
 of the annotated moment, 0.5 s pad before. Writes <dir>/clips/<clip>_{head,body}.mp4.
 
-    uv run analyses/vlm_cut_head.py --dir ~/Documents/research/backbone_data/vlm_pilot2/
+    uv run early/vlm_cut_head.py --dir ~/Documents/research/backbone_data/vlm_pilot2/
 """
 import argparse, csv, subprocess
 from pathlib import Path

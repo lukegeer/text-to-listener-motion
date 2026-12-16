@@ -15,8 +15,8 @@ bootstrap CI over people (--resamples) and a sign-flip permutation p. The human 
 Outputs under --out: results.json, run.json, tables/feeling_shift.csv, tables/per_person.csv,
 figures/feeling_shift.png/pdf.
 
-    uv run analyses/feeling_shift.py --gen ~/Documents/research/backbone_data/v0b/gen_feeling --out ../docs/reports/<date>-feeling-shift/
-    uv run analyses/feeling_shift.py --smoke --gen <dir> --out <scratch>     # tolerate missing conditions, 100 resamples
+    uv run early/feeling_shift.py --gen ~/Documents/research/backbone_data/v0b/gen_feeling --out ../docs/reports/<date>-feeling-shift/
+    uv run early/feeling_shift.py --smoke --gen <dir> --out <scratch>     # tolerate missing conditions, 100 resamples
 """
 import argparse, collections, csv, json, re, subprocess, sys, time
 from pathlib import Path

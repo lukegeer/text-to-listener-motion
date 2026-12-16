@@ -30,8 +30,8 @@ over participants); least-squares slope, Spearman over the five levels, and the 
 Outputs under --out: tables/persona_match.csv, tables/per_participant.csv, tables/calibration.csv,
 figures/persona_match.png/pdf, figures/calibration.png/pdf, results.json, run.json.
 
-    uv run analyses/persona_match.py --gen <generate.py --out> --out ../docs/reports/<date>-persona-match/
-    uv run analyses/persona_match.py --smoke --gen <scratch>/eval_smoke/gen --out <scratch>/eval_smoke/match
+    uv run early/persona_match.py --gen <generate.py --out> --out ../docs/reports/<date>-persona-match/
+    uv run early/persona_match.py --smoke --gen <scratch>/eval_smoke/gen --out <scratch>/eval_smoke/match
 """
 import argparse, collections, csv, json, re, subprocess, sys, time
 from pathlib import Path

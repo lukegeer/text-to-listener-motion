@@ -4,7 +4,7 @@
 # ///
 """Video pilot v2 (2026-11-05): yes/no questions about the head on the head crop and about the hands on the body crop of
 every clip in clips.csv, with a Qwen3.5 vision model. Run on the GPU machine:
-    uv run --with flash-linear-attention analyses/vlm_caption_head.py --dir ~/backbone/vlm_pilot2 --model Qwen/Qwen3.5-9B
+    uv run --with flash-linear-attention early/vlm_caption_head.py --dir ~/backbone/vlm_pilot2 --model Qwen/Qwen3.5-9B
 Writes <dir>/answers_<model tag>.jsonl, one line per clip: clip, label, head and body answers, raw text, seconds.
 --score answers.jsonl: precision and recall of each yes against the human label, to <dir>/results_<tag>.json."""
 import argparse, csv, json, re, time

@@ -10,7 +10,7 @@ positions whose gold is a named class (not <OTHER>) beside the most-common-named
 and over the listening ones, each with a 95% bootstrap interval over people (1,000 resamples). Writes per_class.csv,
 per_class.json and figures/per_class.{png,pdf} under --out (bars annotated with the number of calls and of marks).
 
-    uv run analyses/label_per_class.py --score <score dir> [<score dir> ...] --out <report dir>
+    uv run early/label_per_class.py --score <score dir> [<score dir> ...] --out <report dir>
 """
 import argparse, collections, csv, json
 from pathlib import Path

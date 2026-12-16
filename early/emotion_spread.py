@@ -12,7 +12,7 @@ arousal > 0.4), the category shares, and the between-token share of variance (ho
 token explains); the same split by person (how much is a per-person offset). Writes results.json, tables/per_token.csv,
 tables/per_frame_categories.csv, figures/emotion_spread.png/pdf.
 
-    uv run analyses/emotion_spread.py --out ../docs/reports/2026-10-19-emotion-spread/
+    uv run early/emotion_spread.py --out ../docs/reports/2026-10-19-emotion-spread/
 """
 import argparse, collections, csv, json, subprocess, sys, time
 from pathlib import Path

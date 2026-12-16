@@ -17,7 +17,7 @@ per-recording d's, and the per-recording sd of raw and residual arousal;
 (4) the same for valence.
 Writes tables/au_speech.csv, tables/variance.csv, figures/arousal_mouth.png/pdf, results.json, run.json.
 
-    uv run analyses/arousal_mouth.py --out ../docs/reports/2026-10-19-emotion-in-motion/mouth/
+    uv run early/arousal_mouth.py --out ../docs/reports/2026-10-19-emotion-in-motion/mouth/
 """
 import argparse, csv, json, subprocess, sys, time, warnings
 from pathlib import Path

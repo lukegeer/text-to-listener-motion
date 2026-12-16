@@ -7,8 +7,8 @@
 Reads frames.npy and windows.csv from --windows. A strip is 8 evenly spaced frames, front view
 (x right, y up) with the side view (z right) underneath; a GIF plays the window at 10 fps.
 
-    uv run analyses/render_strips.py --windows <dir> --ids V00_..@13.5:masked --out <dir>
-    uv run analyses/render_strips.py --windows <dir> --ids ... --gif --out <dir>
+    uv run early/render_strips.py --windows <dir> --ids V00_..@13.5:masked --out <dir>
+    uv run early/render_strips.py --windows <dir> --ids ... --gif --out <dir>
 """
 import argparse, csv
 from pathlib import Path

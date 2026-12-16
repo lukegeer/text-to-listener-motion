@@ -3,7 +3,7 @@ overlaps a single-label human moment (at most --anchored) plus random other unit
 a few hundred units a human also described. Writes <out>/corpus_units.csv (kind anchored|free, unit, file_id, place,
 start_s, end_s, clip_start_s, clip_end_s (unit widened to at least --min-clip seconds), human_label, human_annotation,
 entry_name).
-    uv run --with numpy python analyses/vlm_pick_corpus.py --out ~/Documents/research/backbone_data/vlm_corpus
+    uv run --with numpy python early/vlm_pick_corpus.py --out ~/Documents/research/backbone_data/vlm_corpus
 """
 import argparse, collections, csv, random, sys
 from pathlib import Path

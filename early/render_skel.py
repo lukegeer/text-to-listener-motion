@@ -10,7 +10,7 @@ parents in --skel (J and parents, extracted from SMPLX_NEUTRAL_2020.npz). Panels
 top (x right, y up) and side view below (z right, so a nod is a visible tilt of the nose line drawn from the head joint).
 Writes <out>/<id>.mp4.
 
-    uv run analyses/render_skel.py --skel ~/Documents/research/backbone_data/demo_cmp/smplx_skel.npz \
+    uv run early/render_skel.py --skel ~/Documents/research/backbone_data/demo_cmp/smplx_skel.npz \
         --dirs real=~/Documents/research/backbone_data/demo_cmp/ep190 ep190=~/Documents/research/backbone_data/demo_cmp/ep190 \
                ep200=~/Documents/research/backbone_data/demo_cmp/ep200 --out ~/Documents/research/backbone_data/demo_cmp/videos
 """

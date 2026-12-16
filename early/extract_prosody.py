@@ -11,8 +11,8 @@ median voiced pitch (nan when no frame of the word is voiced), db the word's mea
 
 Writes <out>/<file_id>.csv (start, end, f0_st, db), <out>/where.csv (file_id, place) and <out>/log.csv.
 
-    uv run analyses/extract_prosody.py --out ~/Documents/research/backbone_data/seamless_prosody/
-    uv run analyses/extract_prosody.py --smoke --out <scratch>
+    uv run early/extract_prosody.py --out ~/Documents/research/backbone_data/seamless_prosody/
+    uv run early/extract_prosody.py --smoke --out <scratch>
 """
 import argparse, csv, sys, tempfile, urllib.request
 from concurrent.futures import ThreadPoolExecutor

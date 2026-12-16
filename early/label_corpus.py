@@ -24,8 +24,8 @@ a fingertip comes within --contact cm, self_contact only).
 Outputs: <events-dir>/<file_id>.csv and events_all.csv; under --out: results.json, run.json,
 tables/per_family.csv, figures/events_per_minute_hist.png/pdf.
 
-    uv run analyses/label_corpus.py --out ../docs/reports/<date>-corpus-labels/
-    uv run analyses/label_corpus.py --smoke --out <scratch> --events-dir <scratch>/events   # 5 recordings
+    uv run early/label_corpus.py --out ../docs/reports/<date>-corpus-labels/
+    uv run early/label_corpus.py --smoke --out <scratch> --events-dir <scratch>/events   # 5 recordings
 """
 import argparse, collections, csv, json, subprocess, sys, time
 from pathlib import Path
